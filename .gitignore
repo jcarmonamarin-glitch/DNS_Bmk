@@ -1,0 +1,19 @@
+# Entorno virtual
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Empaquetado
+build/
+dist/
+*.spec
+
+# Editores / SO
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

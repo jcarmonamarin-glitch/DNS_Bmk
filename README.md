@@ -22,10 +22,18 @@ se marcan como «Sin respuesta» y se excluyen.
 ## Funciones
 
 - Lista editable de servidores con casillas para elegir cuáles probar.
-- Lista predefinida de DNS públicos (Google, Cloudflare, Quad9, OpenDNS, AdGuard...) más los
-  DNS configurados actualmente en el sistema.
+- Lista predefinida de 50 servidores relevantes para España: DNS públicos (Google, Cloudflare,
+  Quad9, DNS4EU, AdGuard, Control D, OpenDNS, CleanBrowsing...) en sus variantes sin filtro,
+  antimalware, antipublicidad y control parental, más los de los principales operadores
+  españoles (que normalmente solo responden a sus propios clientes).
+- Detección de los DNS que está usando el sistema en ese momento.
+- Comprobación al arrancar de qué servidores responden, y botón «Borrar muertos» para
+  quitarlos antes de la prueba.
 - Añadir varios servidores a la vez pegando una IP por línea (IPv4 e IPv6).
 - Gráfica de barras comparativa y tabla ordenable con media, mínimo y máximo.
+- Top 3 de servidores recomendados (oro, plata y bronce) al terminar la prueba. Se descartan
+  los que pierden más del 5 % de las consultas y se puntúa un 60 % la latencia cacheada y un
+  40 % la no cacheada, cada una relativa al mejor servidor.
 - La lista y las opciones se guardan entre sesiones.
 
 ## Instalación y uso

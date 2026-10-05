@@ -49,6 +49,42 @@ UNCACHED_ZONES = [
 DEAD_AFTER_FAILURES = 3
 
 
+# Recomendación: servidores con menos fiabilidad que esta quedan descartados, porque
+# una consulta perdida cuesta segundos y pesa más que cualquier diferencia en ms.
+MIN_RELIABILITY = 95.0
+# Peso de la latencia cacheada frente a la no cacheada. La mayoría de las consultas
+# reales se responden desde la caché, pero un fallo de caché es mucho más caro.
+CACHED_WEIGHT = 0.6
+
+
+def recommend(summaries: list[dict], count: int = 3) -> list[int]:
+    """Índices de los servidores más recomendados, del mejor al peor.
+
+    Cada latencia media se divide por la del mejor servidor de la prueba, de modo
+    que la no cacheada (con valores mucho mayores) no domine solo por su escala.
+    """
+    candidates = [
+        i
+        for i, s in enumerate(summaries)
+        if s["cached"]["mean"] is not None
+        and s["uncached"]["mean"] is not None
+        and (s["reliability"] or 0) >= MIN_RELIABILITY
+    ]
+    if not candidates:
+        return []
+    best_cached = min(summaries[i]["cached"]["mean"] for i in candidates)
+    best_uncached = min(summaries[i]["uncached"]["mean"] for i in candidates)
+
+    def score(i: int) -> float:
+        s = summaries[i]
+        return (
+            CACHED_WEIGHT * s["cached"]["mean"] / best_cached
+            + (1 - CACHED_WEIGHT) * s["uncached"]["mean"] / best_uncached
+        )
+
+    return sorted(candidates, key=score)[:count]
+
+
 class Status:
     PENDING = "Pendiente"
     TESTING = "Probando"
@@ -78,6 +114,20 @@ def timed_query(address: str, qname: str, timeout: float) -> float | None:
     if response.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
         return None
     return elapsed_ms
+
+
+def check_server(address: str, timeout: float, attempts: int = 2) -> float | None:
+    """Comprobación rápida de que el servidor responde a consultas DNS.
+
+    Se usa una consulta DNS y no un ping ICMP: muchos servidores DNS no responden
+    al ping, y responder al ping no garantiza que resuelvan nombres.
+    Devuelve el tiempo de la primera respuesta en ms, o None si no responde.
+    """
+    for _ in range(attempts):
+        ms = timed_query(address, CACHED_DOMAINS[0], timeout)
+        if ms is not None:
+            return ms
+    return None
 
 
 def random_label(length: int = 12) -> str:

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from PySide6.QtCore import QObject, QRectF, QSettings, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QObject, QRectF, QSettings, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -28,9 +29,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .engine import Benchmark, Status, parse_address
-from .servers import default_server_list, parse_server_lines
+from .engine import Benchmark, Status, check_server, parse_address, recommend
+from .servers import default_server_list, parse_server_lines, with_current_system_servers
 
+# Oro, plata y bronce para los tres servidores recomendados.
+RANK_COLORS = [QColor("#d4a017"), QColor("#9aa4ae"), QColor("#c07a3a")]
 CACHED_COLOR = QColor("#2e9d5b")
 UNCACHED_COLOR = QColor("#3478c6")
 DEAD_COLOR = QColor("#c0392b")
@@ -38,6 +41,13 @@ DEAD_COLOR = QColor("#c0392b")
 
 def fmt_ms(value: float | None) -> str:
     return f"{value:.1f}" if value is not None else "—"
+
+
+def rank_tint(rank: int) -> QColor:
+    """Color de fondo suave para la fila de un servidor recomendado (rank empieza en 1)."""
+    color = QColor(RANK_COLORS[rank - 1])
+    color.setAlpha(60)
+    return color
 
 
 def server_label(summary: dict) -> str:
@@ -82,6 +92,7 @@ class BarChart(QWidget):
     LEGEND_H = 30
     LABEL_W = 230
     ROW_H = 36
+    BADGE_D = 20
 
     def __init__(self):
         super().__init__()
@@ -89,8 +100,10 @@ class BarChart(QWidget):
 
     def set_data(self, summaries: list[dict]) -> None:
         def sort_key(s):
+            # Primero el podio en orden; después el resto por latencia cacheada.
+            rank = s.get("rank") or float("inf")
             cached, uncached = s["cached"]["mean"], s["uncached"]["mean"]
-            return (cached is None, cached or 0.0, uncached or float("inf"))
+            return (rank, cached is None, cached or 0.0, uncached or float("inf"))
 
         self._rows = sorted(summaries, key=sort_key)
         self.setMinimumHeight(self.MARGIN * 2 + self.LEGEND_H + len(self._rows) * self.ROW_H)
@@ -131,14 +144,21 @@ class BarChart(QWidget):
         top = self.MARGIN + self.LEGEND_H
         for n, s in enumerate(self._rows):
             row_top = top + n * self.ROW_H
-            if n % 2:
+            rank = s.get("rank")
+            if rank:
+                p.fillRect(QRectF(0, row_top, width, self.ROW_H), rank_tint(rank))
+            elif n % 2:
                 p.fillRect(QRectF(0, row_top, width, self.ROW_H), pal.color(QPalette.AlternateBase))
 
             p.setFont(self.font())
+            if rank:
+                self._draw_badge(p, self.MARGIN, row_top + (self.ROW_H - self.BADGE_D) / 2, rank)
             p.setPen(text_color)
-            label = fm.elidedText(server_label(s), Qt.ElideRight, self.LABEL_W - 10)
+            label_x = self.MARGIN + self.BADGE_D + 6
+            label_w = self.LABEL_W - (label_x - self.MARGIN) - 10
+            label = fm.elidedText(server_label(s), Qt.ElideRight, label_w)
             p.drawText(
-                QRectF(self.MARGIN, row_top, self.LABEL_W - 10, self.ROW_H),
+                QRectF(label_x, row_top, label_w, self.ROW_H),
                 Qt.AlignVCenter | Qt.AlignLeft,
                 label,
             )
@@ -167,6 +187,19 @@ class BarChart(QWidget):
                     f"{value:.1f} ms",
                 )
 
+    def _draw_badge(self, p: QPainter, x: float, y: float, rank: int) -> None:
+        """Círculo de color con el puesto del servidor recomendado."""
+        p.setPen(Qt.NoPen)
+        p.setBrush(RANK_COLORS[rank - 1])
+        p.drawEllipse(QRectF(x, y, self.BADGE_D, self.BADGE_D))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QColor("white"))
+        font = p.font()
+        font.setBold(True)
+        p.setFont(font)
+        p.drawText(QRectF(x, y, self.BADGE_D, self.BADGE_D), Qt.AlignCenter, str(rank))
+        p.setFont(self.font())
+
     def _draw_legend(self, p: QPainter, text_color: QColor) -> None:
         x = self.MARGIN
         y = self.MARGIN
@@ -194,17 +227,49 @@ class NumericItem(QTableWidgetItem):
         return super().__lt__(other)
 
 
+class CheckWorker(QObject):
+    """Comprueba en paralelo qué servidores responden, en un hilo aparte."""
+
+    result = Signal(str, object)
+    finished = Signal()
+
+    def __init__(self, addresses: list[str], timeout: float):
+        super().__init__()
+        self._addresses = addresses
+        self._timeout = timeout
+
+    @Slot()
+    def run(self) -> None:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            futures = {pool.submit(check_server, a, self._timeout): a for a in self._addresses}
+            for future in as_completed(futures):
+                self.result.emit(futures[future], future.result())
+        self.finished.emit()
+
+
 class ServerList(QWidget):
     """Lista editable de servidores con casilla para incluirlos en la prueba."""
 
+    NAME_COL, ADDRESS_COL, STATUS_COL = range(3)
+    ALIVE, DEAD = "alive", "dead"
+
+    check_requested = Signal()
+    checking_changed = Signal(bool)
+
     def __init__(self):
         super().__init__()
-        self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Nombre", "Dirección IP"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._check_thread: QThread | None = None
+        self._check_worker: CheckWorker | None = None
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Nombre", "Dirección IP", "Estado"])
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(self.NAME_COL, QHeaderView.Stretch)
+        header.setSectionResizeMode(self.ADDRESS_COL, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(self.STATUS_COL, QHeaderView.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.itemChanged.connect(self._on_item_changed)
 
         add_btn = QPushButton("Añadir…")
         add_btn.setToolTip("Añade uno o varios servidores (una IP por línea)")
@@ -216,42 +281,163 @@ class ServerList(QWidget):
         none_btn = QPushButton("Ninguno")
         none_btn.clicked.connect(lambda: self._check_all(False))
         reset_btn = QPushButton("Predefinidos")
-        reset_btn.setToolTip("Restaura la lista de DNS públicos predefinida")
+        reset_btn.setToolTip("Restaura la lista de DNS predefinida")
         reset_btn.clicked.connect(self._reset)
 
-        buttons = QHBoxLayout()
+        self.check_btn = QPushButton("Comprobar servidores")
+        self.check_btn.setToolTip("Envía una consulta DNS a cada servidor para ver cuáles responden")
+        self.check_btn.clicked.connect(self.check_requested)
+        self.remove_dead_btn = QPushButton("Borrar muertos")
+        self.remove_dead_btn.setToolTip("Quita de la lista los servidores que no han respondido")
+        self.remove_dead_btn.setEnabled(False)
+        self.remove_dead_btn.clicked.connect(self._remove_dead)
+
+        edit_buttons = QHBoxLayout()
         for btn in (add_btn, remove_btn, all_btn, none_btn, reset_btn):
-            buttons.addWidget(btn)
+            edit_buttons.addWidget(btn)
+        check_buttons = QHBoxLayout()
+        check_buttons.addWidget(self.check_btn)
+        check_buttons.addWidget(self.remove_dead_btn)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.table)
-        layout.addLayout(buttons)
+        layout.addLayout(edit_buttons)
+        layout.addLayout(check_buttons)
 
     def set_servers(self, servers: list[dict]) -> None:
         self.table.setRowCount(0)
         for s in servers:
-            self._append(s["name"], s["address"], s.get("enabled", True))
+            self._append(s["name"], s["address"], s.get("enabled", True), s.get("system", False))
+        self._update_remove_dead_btn()
 
     def servers(self) -> list[dict]:
         result = []
         for row in range(self.table.rowCount()):
-            name_item, address_item = self.table.item(row, 0), self.table.item(row, 1)
-            result.append({
+            name_item = self.table.item(row, self.NAME_COL)
+            address_item = self.table.item(row, self.ADDRESS_COL)
+            server = {
                 "name": name_item.text().strip(),
                 "address": address_item.text().strip(),
                 "enabled": name_item.checkState() == Qt.Checked,
-            })
+            }
+            if name_item.data(Qt.UserRole):
+                server["system"] = True
+            result.append(server)
         return result
 
-    def _append(self, name: str, address: str, enabled: bool = True) -> None:
+    # --- Comprobación de servidores ---
+
+    def is_checking(self) -> bool:
+        return self._check_thread is not None and self._check_thread.isRunning()
+
+    def check(self, timeout: float) -> None:
+        """Comprueba todos los servidores de la lista (marcados o no)."""
+        if self.is_checking():
+            return
+        addresses = []
+        for row in range(self.table.rowCount()):
+            address = parse_address(self.table.item(row, self.ADDRESS_COL).text())
+            if address:
+                addresses.append(address)
+                self._set_status_item(row, "Comprobando…", None)
+            else:
+                self._set_status_item(row, "IP no válida", self.DEAD)
+        if not addresses:
+            self._update_remove_dead_btn()
+            return
+
+        # El hilo de una comprobación anterior puede estar terminando todavía.
+        self.wait_for_check()
+        self._check_worker = CheckWorker(list(dict.fromkeys(addresses)), timeout)
+        self._check_thread = QThread()
+        self._check_worker.moveToThread(self._check_thread)
+        self._check_thread.started.connect(self._check_worker.run)
+        self._check_worker.result.connect(self.set_status)
+        self._check_worker.finished.connect(self._check_thread.quit)
+        self._check_worker.finished.connect(self._on_check_finished)
+        self._set_checking(True)
+        self._check_thread.start()
+
+    def wait_for_check(self) -> None:
+        if self._check_thread is not None:
+            self._check_thread.wait()
+
+    @Slot(str, object)
+    def set_status(self, address: str, ms: float | None) -> None:
+        """Marca como vivo (con su tiempo de respuesta) o muerto un servidor."""
+        for row in range(self.table.rowCount()):
+            if parse_address(self.table.item(row, self.ADDRESS_COL).text()) == address:
+                if ms is None:
+                    self._set_status_item(row, "✗ Sin respuesta", self.DEAD)
+                else:
+                    self._set_status_item(row, f"✓ {ms:.0f} ms", self.ALIVE)
+        self._update_remove_dead_btn()
+
+    def dead_count(self) -> int:
+        return sum(1 for row in range(self.table.rowCount()) if self._status_of(row) == self.DEAD)
+
+    @Slot()
+    def _on_check_finished(self) -> None:
+        self._set_checking(False)
+        self._update_remove_dead_btn()
+
+    def _set_checking(self, checking: bool) -> None:
+        self.check_btn.setEnabled(not checking)
+        self.check_btn.setText("Comprobando…" if checking else "Comprobar servidores")
+        self.table.setEnabled(not checking)
+        self.checking_changed.emit(checking)
+
+    def _status_of(self, row: int) -> str | None:
+        item = self.table.item(row, self.STATUS_COL)
+        return item.data(Qt.UserRole) if item else None
+
+    def _set_status_item(self, row: int, text: str, state: str | None) -> None:
+        item = QTableWidgetItem(text)
+        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+        item.setData(Qt.UserRole, state)
+        if state == self.DEAD:
+            item.setForeground(DEAD_COLOR)
+        elif state == self.ALIVE:
+            item.setForeground(CACHED_COLOR)
+        self.table.blockSignals(True)
+        self.table.setItem(row, self.STATUS_COL, item)
+        self.table.blockSignals(False)
+
+    def _remove_dead(self) -> None:
+        for row in reversed(range(self.table.rowCount())):
+            if self._status_of(row) == self.DEAD:
+                self.table.removeRow(row)
+        self._update_remove_dead_btn()
+
+    def _update_remove_dead_btn(self) -> None:
+        dead = self.dead_count()
+        self.remove_dead_btn.setEnabled(dead > 0)
+        self.remove_dead_btn.setText(f"Borrar muertos ({dead})" if dead else "Borrar muertos")
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        # Si se edita la dirección, el estado anterior deja de ser válido.
+        if item.column() == self.ADDRESS_COL:
+            self._set_status_item(item.row(), "", None)
+            self._update_remove_dead_btn()
+
+    # --- Edición de la lista ---
+
+    def _append(self, name: str, address: str, enabled: bool = True, system: bool = False) -> None:
         row = self.table.rowCount()
+        self.table.blockSignals(True)
         self.table.insertRow(row)
         name_item = QTableWidgetItem(name)
         name_item.setFlags(name_item.flags() | Qt.ItemIsUserCheckable)
         name_item.setCheckState(Qt.Checked if enabled else Qt.Unchecked)
-        self.table.setItem(row, 0, name_item)
-        self.table.setItem(row, 1, QTableWidgetItem(address))
+        if system:
+            # Las entradas del sistema se regeneran en cada arranque.
+            name_item.setData(Qt.UserRole, True)
+            name_item.setToolTip("DNS que está usando el sistema ahora mismo")
+        self.table.setItem(row, self.NAME_COL, name_item)
+        self.table.setItem(row, self.ADDRESS_COL, QTableWidgetItem(address))
+        self.table.blockSignals(False)
+        self._set_status_item(row, "", None)
 
     def _add_dialog(self) -> None:
         text, ok = QInputDialog.getMultiLineText(
@@ -278,16 +464,18 @@ class ServerList(QWidget):
             )
         if added:
             self.table.scrollToBottom()
+            self.check_requested.emit()
 
     def _remove_selected(self) -> None:
         rows = sorted({index.row() for index in self.table.selectedIndexes()}, reverse=True)
         for row in rows:
             self.table.removeRow(row)
+        self._update_remove_dead_btn()
 
     def _check_all(self, checked: bool) -> None:
         state = Qt.Checked if checked else Qt.Unchecked
         for row in range(self.table.rowCount()):
-            self.table.item(row, 0).setCheckState(state)
+            self.table.item(row, self.NAME_COL).setCheckState(state)
 
     def _reset(self) -> None:
         answer = QMessageBox.question(
@@ -295,9 +483,11 @@ class ServerList(QWidget):
         )
         if answer == QMessageBox.Yes:
             self.set_servers(default_server_list())
+            self.check_requested.emit()
 
 
 RESULT_COLUMNS = [
+    "Top",
     "Servidor",
     "Dirección",
     "Estado",
@@ -309,7 +499,7 @@ RESULT_COLUMNS = [
     "No cacheado\nmáx",
     "Fiabilidad",
 ]
-SORT_COLUMN = 3  # cacheado, media
+SORT_COLUMN = 0  # top 3 y después por latencia cacheada
 
 
 class MainWindow(QMainWindow):
@@ -325,6 +515,8 @@ class MainWindow(QMainWindow):
         # --- Panel izquierdo: servidores y opciones ---
         self.server_list = ServerList()
         self.server_list.set_servers(self._load_servers())
+        self.server_list.check_requested.connect(self._check_servers)
+        self.server_list.checking_changed.connect(self._on_checking_changed)
         servers_box = QGroupBox("Servidores DNS")
         QVBoxLayout(servers_box).addWidget(self.server_list)
 
@@ -389,6 +581,27 @@ class MainWindow(QMainWindow):
         splitter.setSizes([420, 830])
         self.setCentralWidget(splitter)
         self.statusBar().showMessage("Listo")
+        # Comprobación inicial de qué servidores responden.
+        QTimer.singleShot(0, self._check_servers)
+
+    # --- Comprobación de servidores ---
+
+    def _check_servers(self) -> None:
+        self.statusBar().showMessage("Comprobando qué servidores responden…")
+        self.server_list.check(self.timeout_spin.value() / 1000)
+
+    @Slot(bool)
+    def _on_checking_changed(self, checking: bool) -> None:
+        self.start_btn.setEnabled(not checking)
+        if not checking:
+            dead = self.server_list.dead_count()
+            if dead:
+                self.statusBar().showMessage(
+                    f"{dead} servidores no responden. "
+                    "Pulsa «Borrar muertos» para quitarlos de la lista."
+                )
+            else:
+                self.statusBar().showMessage("Todos los servidores responden")
 
     # --- Ejecución de la prueba ---
 
@@ -458,20 +671,33 @@ class MainWindow(QMainWindow):
     @Slot()
     def _on_finished(self) -> None:
         self._set_running(False)
+        for s in self._summaries:
+            if s["status"] == Status.DEAD:
+                self.server_list.set_status(s["address"], None)
+
+        cancelled = any(s["status"] == Status.CANCELLED for s in self._summaries)
+        # Con una prueba detenida a medias los datos no son comparables: sin top 3.
+        top = [] if cancelled else recommend(self._summaries)
+        for rank, index in enumerate(top, start=1):
+            self._summaries[index] = {**self._summaries[index], "rank": rank}
+            # La ordenación sigue desactivada: la fila coincide con el índice.
+            self._fill_row(index, self._summaries[index])
+        self.chart.set_data(self._summaries)
+
         self.results_table.setSortingEnabled(True)
         self.results_table.sortItems(SORT_COLUMN, Qt.AscendingOrder)
 
-        tested = [s for s in self._summaries if s["cached"]["mean"] is not None]
-        if any(s["status"] == Status.CANCELLED for s in self._summaries):
+        if cancelled:
             self.statusBar().showMessage("Prueba detenida")
-        elif tested:
-            best_cached = min(tested, key=lambda s: s["cached"]["mean"])
-            with_uncached = [s for s in tested if s["uncached"]["mean"] is not None]
-            message = f'Prueba completada · Más rápido cacheado: {server_label(best_cached)}'
-            if with_uncached:
-                best_uncached = min(with_uncached, key=lambda s: s["uncached"]["mean"])
-                message += f' · Más rápido no cacheado: {server_label(best_uncached)}'
-            self.statusBar().showMessage(message)
+        elif top:
+            podium = " · ".join(
+                f"{rank}º {server_label(self._summaries[i])}" for rank, i in enumerate(top, start=1)
+            )
+            self.statusBar().showMessage(f"Prueba completada · Recomendados: {podium}")
+        elif any(s["cached"]["mean"] is not None for s in self._summaries):
+            self.statusBar().showMessage(
+                "Prueba completada: ningún servidor alcanza la fiabilidad mínima para recomendarlo"
+            )
         else:
             self.statusBar().showMessage("Prueba completada: ningún servidor respondió")
 
@@ -491,7 +717,21 @@ class MainWindow(QMainWindow):
         if s["status"] == Status.DEAD:
             status_item.setForeground(DEAD_COLOR)
         reliability = s["reliability"]
+        rank = s.get("rank")
+        # Al ordenar por esta columna va primero el podio y después el resto por
+        # latencia cacheada.
+        cached_mean = s["cached"]["mean"]
+        sort_value = rank if rank else (1000 + cached_mean if cached_mean is not None else None)
+        rank_item = NumericItem(sort_value, f"{rank}º" if rank else "")
+        rank_item.setTextAlignment(Qt.AlignCenter)
+        if rank:
+            font = rank_item.font()
+            font.setBold(True)
+            rank_item.setFont(font)
+            rank_item.setBackground(RANK_COLORS[rank - 1])
+            rank_item.setForeground(QColor("white"))
         items = [
+            rank_item,
             QTableWidgetItem(s["name"]),
             QTableWidgetItem(s["address"]),
             status_item,
@@ -505,6 +745,8 @@ class MainWindow(QMainWindow):
             f"{reliability:.0f} %" if reliability is not None else "—",
         ))
         for col, item in enumerate(items):
+            if rank and col > 0:
+                item.setBackground(rank_tint(rank))
             self.results_table.setItem(row, col, item)
 
     # --- Persistencia ---
@@ -515,12 +757,13 @@ class MainWindow(QMainWindow):
             try:
                 servers = json.loads(raw)
                 if isinstance(servers, list):
-                    return servers
+                    return with_current_system_servers(servers)
             except (TypeError, ValueError):
                 pass
         return default_server_list()
 
     def closeEvent(self, event) -> None:
+        self.server_list.wait_for_check()
         if self._thread is not None and self._thread.isRunning():
             self._stop()
             self._thread.wait()

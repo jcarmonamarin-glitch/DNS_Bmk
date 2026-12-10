@@ -48,6 +48,7 @@ RANK_COLORS = [QColor("#d4a017"), QColor("#9aa4ae"), QColor("#c07a3a")]
 CACHED_COLOR = QColor("#2e9d5b")
 UNCACHED_COLOR = QColor("#3478c6")
 DOTCOM_COLOR = QColor("#8e5bb5")
+CDN_COLOR = QColor("#e08a1e")
 DEAD_COLOR = QColor("#c0392b")
 WARNING_COLOR = QColor("#d35400")
 CATEGORY_STYLE = {
@@ -117,7 +118,7 @@ class BarChart(QWidget):
     MARGIN = 12
     LEGEND_H = 30
     LABEL_W = 230
-    ROW_H = 48
+    ROW_H = 60
     BADGE_D = 20
 
     def __init__(self):
@@ -151,15 +152,10 @@ class BarChart(QWidget):
         value_w = fm.horizontalAdvance("00000.0 ms") + 8
         bar_x = self.MARGIN + self.LABEL_W
         bar_max_w = max(10, width - bar_x - value_w - self.MARGIN)
-        bar_h = (self.ROW_H - 10) / len(CATEGORIES)
+        bar_h = (self.ROW_H - 10) / (len(CATEGORIES) + 1)
 
-        medians = [
-            s[key]["median"]
-            for s in self._rows
-            for key in CATEGORIES
-            if s[key]["median"] is not None
-        ]
-        max_value = max(medians, default=1.0)
+        values = [v for s in self._rows for v, _ in self._bars(s) if v is not None]
+        max_value = max(values, default=1.0)
 
         top = self.MARGIN + self.LEGEND_H
         for n, s in enumerate(self._rows):
@@ -178,8 +174,8 @@ class BarChart(QWidget):
             label_w = self.LABEL_W - (label_x - self.MARGIN) - 10
             label = fm.elidedText(server_label(s), Qt.ElideRight, label_w)
             p.drawText(
-                QRectF(label_x, row_top, label_w, self.ROW_H),
-                Qt.AlignVCenter | Qt.AlignLeft,
+                QRectF(label_x, row_top + 4, label_w, self.ROW_H / 2 - 4),
+                Qt.AlignBottom | Qt.AlignLeft,
                 label,
             )
 
@@ -192,18 +188,26 @@ class BarChart(QWidget):
                 )
                 continue
 
+            # Segunda línea: el aviso de secuestro o la puntuación que decide el puesto.
+            second_line = ""
             if is_hijacking(s):
                 p.setPen(WARNING_COLOR)
+                second_line = "⚠ Secuestra NXDOMAIN"
+            elif s.get("score") is not None:
+                p.setPen(muted_color)
+                second_line = f"Puntuación: {s['score']:.1f} ms"
+            elif s.get("note"):
+                p.setPen(muted_color)
+                second_line = s["note"]
+            if second_line:
                 p.drawText(
-                    QRectF(label_x, row_top + self.ROW_H - 16, label_w, 16),
-                    Qt.AlignVCenter | Qt.AlignLeft,
-                    "⚠ Secuestra NXDOMAIN",
+                    QRectF(label_x, row_top + self.ROW_H / 2 + 2, label_w, self.ROW_H / 2 - 6),
+                    Qt.AlignTop | Qt.AlignLeft,
+                    fm.elidedText(second_line, Qt.ElideRight, label_w),
                 )
 
             p.setFont(small_font)
-            for k, key in enumerate(CATEGORIES):
-                color = CATEGORY_STYLE[key][1]
-                value = s[key]["median"]
+            for k, (value, color) in enumerate(self._bars(s)):
                 if value is None:
                     continue
                 bar_y = row_top + 5 + k * bar_h
@@ -215,6 +219,13 @@ class BarChart(QWidget):
                     Qt.AlignVCenter | Qt.AlignLeft,
                     f"{value:.1f} ms",
                 )
+
+    @staticmethod
+    def _bars(s: dict) -> list[tuple[float | None, QColor]]:
+        """Valor y color de cada barra de un servidor: medianas y tiempo hasta el CDN."""
+        bars = [(s[key]["median"], CATEGORY_STYLE[key][1]) for key in CATEGORIES]
+        bars.append((s["cdn_ms"], CDN_COLOR))
+        return bars
 
     def _draw_badge(self, p: QPainter, x: float, y: float, rank: int) -> None:
         """Círculo de color con el puesto del servidor recomendado."""
@@ -233,8 +244,9 @@ class BarChart(QWidget):
         x = self.MARGIN
         y = self.MARGIN
         fm = p.fontMetrics()
-        for label, color in CATEGORY_STYLE.values():
-            text = f"{label} (mediana)"
+        legend = [(f"{label} (mediana)", color) for label, color in CATEGORY_STYLE.values()]
+        legend.append(("Conexión al CDN asignado", CDN_COLOR))
+        for text, color in legend:
             p.fillRect(QRectF(x, y + 4, 14, 14), color)
             p.setPen(text_color)
             p.drawText(QRectF(x + 20, y, 200, 22), Qt.AlignVCenter | Qt.AlignLeft, text)
@@ -294,9 +306,9 @@ class ServerList(QWidget):
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["Nombre", "Dirección IP", "Estado"])
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(self.NAME_COL, QHeaderView.Stretch)
-        header.setSectionResizeMode(self.ADDRESS_COL, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(self.STATUS_COL, QHeaderView.ResizeToContents)
+        # Columnas redimensionables con el ratón; la última ocupa el espacio que sobra.
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setStretchLastSection(True)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.itemChanged.connect(self._on_item_changed)
@@ -335,11 +347,22 @@ class ServerList(QWidget):
         layout.addLayout(edit_buttons)
         layout.addLayout(check_buttons)
 
+    # Ancho máximo inicial de la columna de nombre, para que quepan la IP y el estado.
+    NAME_MAX_W = 200
+
     def set_servers(self, servers: list[dict]) -> None:
         self.table.setRowCount(0)
         for s in servers:
             self._append(s["name"], s["address"], s.get("enabled", True), s.get("system", False))
         self._update_remove_dead_btn()
+        self.fit_columns()
+
+    def fit_columns(self) -> None:
+        """Ajusta el ancho inicial de las columnas al contenido (luego se pueden cambiar)."""
+        self.table.resizeColumnToContents(self.NAME_COL)
+        self.table.resizeColumnToContents(self.ADDRESS_COL)
+        if self.table.columnWidth(self.NAME_COL) > self.NAME_MAX_W:
+            self.table.setColumnWidth(self.NAME_COL, self.NAME_MAX_W)
 
     def servers(self) -> list[dict]:
         result = []
@@ -556,6 +579,10 @@ class MainWindow(QMainWindow):
         # --- Panel izquierdo: servidores y opciones ---
         self.server_list = ServerList()
         self.server_list.set_servers(self._load_servers())
+        # Anchos de columna que dejó el usuario la última vez.
+        columns = self._settings.value("server_columns")
+        if columns is not None:
+            self.server_list.table.horizontalHeader().restoreState(columns)
         self.server_list.check_requested.connect(self._check_servers)
         self.server_list.checking_changed.connect(self._on_checking_changed)
         servers_box = QGroupBox("Servidores DNS")
@@ -613,7 +640,7 @@ class MainWindow(QMainWindow):
         self.results_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.results_table.verticalHeader().setVisible(False)
         header = self.results_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(True)
 
         tabs = QTabWidget()
@@ -742,6 +769,7 @@ class MainWindow(QMainWindow):
 
         self.results_table.setSortingEnabled(True)
         self.results_table.sortItems(SORT_COLUMN, Qt.AscendingOrder)
+        self.results_table.resizeColumnsToContents()
 
         if cancelled:
             self.statusBar().showMessage("Prueba detenida")
@@ -773,6 +801,7 @@ class MainWindow(QMainWindow):
         self.results_table.setRowCount(len(self._summaries))
         for i, summary in enumerate(self._summaries):
             self._fill_row(i, summary)
+        self.results_table.resizeColumnsToContents()
 
     def _fill_row(self, row: int, s: dict) -> None:
         status_item = QTableWidgetItem(s["status"])
@@ -849,6 +878,9 @@ class MainWindow(QMainWindow):
             self._stop()
             self._thread.wait()
         self._settings.setValue("servers", json.dumps(self.server_list.servers()))
+        self._settings.setValue(
+            "server_columns", self.server_list.table.horizontalHeader().saveState()
+        )
         self._settings.setValue("queries", self.queries_spin.value())
         self._settings.setValue("timeout_ms", self.timeout_spin.value())
         super().closeEvent(event)

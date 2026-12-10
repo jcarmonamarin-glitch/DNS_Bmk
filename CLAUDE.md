@@ -34,8 +34,10 @@ python -m venv .venv
     (secuencial a propósito, para que las mediciones no se interfieran). Cada ronda: cacheado
     (dominio popular, exige NOERROR con IP), no cacheado (subdominio aleatorio de `UNCACHED_ZONES`)
     y .com (nombre .com aleatorio). Todos los servidores reciben el mismo dominio/zona en cada ronda.
-    Al final, medición CDN: resuelve `CDN_HOSTS` y mide la conexión TCP:443 a la IP (mínimo de 3,
-    con caché por IP). Una IP devuelta para un nombre inexistente suma a `hijacked`.
+    Cada ronda resuelve también un sitio de `CDN_HOSTS` (por turno) y guarda las IPs; al final mide
+    la conexión TCP:443 a todas (mínimo de 3, caché por IP) y hace media por sitio y luego entre
+    sitios. Una sola resolución por sitio no sirve: Google alterna IPs a 10 y 20 ms al azar y eso
+    decidía el top (pasó: DNS4EU ganaba al DNS del sistema, mejor en todo lo demás). Una IP devuelta para un nombre inexistente suma a `hijacked`.
   - `UNCACHED_ZONES` deben ser zonas sin DNSSEC (por la caché NSEC agresiva, RFC 8198) y sin comodín.
   - `score_servers()` / `recommend()`: coste por tipo = (mediana + p90)/2 + pérdidas × 1000 ms
     (reintento de Windows); pesos `WEIGHTS` 0,6/0,25/0,15; más `CDN_WEIGHT` × CDN (si falta, el peor).

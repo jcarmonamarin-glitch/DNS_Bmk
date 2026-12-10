@@ -9,9 +9,9 @@ Para cada servidor se miden tres tipos de consulta (como *DNS Benchmark* de GRC)
 - **.com**: nombres aleatorios inexistentes bajo .com. El servidor tiene que preguntar a
   los servidores de .com, así que mide lo bien conectado que está con ellos.
 
-Además, al final se mide la **calidad CDN**: a qué distancia (tiempo de ida y vuelta TCP)
-quedan los servidores web que el DNS asigna para sitios servidos por CDN. Un DNS muy
-rápido que manda al usuario a un nodo CDN lejano empeora la carga de todas las páginas.
+Además se mide la **calidad CDN**: a qué distancia (tiempo de ida y vuelta TCP) quedan los
+servidores web que el DNS asigna para sitios servidos por CDN. Un DNS muy rápido que manda
+al usuario a un nodo CDN lejano empeora la carga de todas las páginas.
 
 Y se comprueba si el servidor **secuestra NXDOMAIN**: si devuelve una IP (normalmente de
 una página de publicidad) para nombres que no existen.
@@ -66,8 +66,11 @@ UNCACHED_ZONES = [
     "wikipedia.org",
 ]
 
-# Sitios servidos por CDN que eligen el nodo según el DNS que pregunta. Se resuelven
-# con cada servidor y se mide el tiempo de conexión a la IP que devuelve.
+# Sitios servidos por CDN que eligen el nodo según el DNS que pregunta. En cada ronda se
+# resuelve uno (por turno) con cada servidor y al final se mide el tiempo de conexión a
+# todas las IPs recibidas. Hacen falta varias muestras por sitio: los CDN reparten la
+# carga devolviendo IPs distintas en cada consulta (Google alterna entre nodos a 10 y a
+# 20 ms sin que importe el DNS), y con una sola muestra el resultado sería cuestión de suerte.
 CDN_HOSTS = [
     "www.google.com",
     "www.youtube.com",
@@ -259,6 +262,8 @@ class ServerResult:
     dotcom: TimingStats = field(default_factory=TimingStats)
     # Respuestas con IP a nombres que no existen.
     hijacked: int = 0
+    # IPs que ha devuelto el servidor para cada sitio de CDN_HOSTS.
+    cdn_ips: dict[str, list[str]] = field(default_factory=dict)
     # Tiempo medio de conexión a los nodos CDN que asigna el servidor.
     cdn_ms: float | None = None
 
@@ -420,31 +425,41 @@ class Benchmark:
             else:
                 stats.add(None)
 
+        # Muestra CDN: qué IPs asigna el servidor (las conexiones se miden al final,
+        # para no interferir con los tiempos de las consultas).
+        host = CDN_HOSTS[round_no % len(CDN_HOSTS)]
+        reply = send_query(result.address, host, self.timeout)
+        if reply is not None and reply.is_answer:
+            ips = [a for a in reply.addresses if ipaddress.ip_address(a).is_global]
+            result.cdn_ips.setdefault(host, []).extend(ips)
+
     def _measure_cdn(self, alive: list[int]) -> None:
-        """Mide a qué distancia quedan los nodos CDN que asigna cada servidor."""
+        """Mide a qué distancia quedan los nodos CDN que ha asignado cada servidor.
+
+        Media por sitio de todas las IPs recibidas, y después media entre sitios, para
+        que cada sitio pese lo mismo aunque devuelva más IPs.
+        """
         for i in alive:
             if self._stopped:
                 break
             result = self.results[i]
             result.status = Status.CDN
             self._on_update(i, result)
-            rtts = []
-            for host in CDN_HOSTS:
+            host_means = []
+            for ips in result.cdn_ips.values():
                 if self._stopped:
                     break
-                reply = send_query(result.address, host, self.timeout)
-                if reply is None or not reply.is_answer:
-                    continue
-                ip = next((a for a in reply.addresses if ipaddress.ip_address(a).is_global), None)
-                if ip is None:
-                    continue
-                if ip not in self._rtt_cache:
-                    self._rtt_cache[ip] = tcp_rtt(ip)
-                if self._rtt_cache[ip] is not None:
-                    rtts.append(self._rtt_cache[ip])
+                rtts = []
+                for ip in ips:
+                    if ip not in self._rtt_cache:
+                        self._rtt_cache[ip] = tcp_rtt(ip)
+                    if self._rtt_cache[ip] is not None:
+                        rtts.append(self._rtt_cache[ip])
+                if rtts:
+                    host_means.append(statistics.fmean(rtts))
             # Con menos de la mitad de los sitios medidos la media no es comparable.
-            if not self._stopped and len(rtts) * 2 >= len(CDN_HOSTS):
-                result.cdn_ms = statistics.fmean(rtts)
+            if not self._stopped and len(host_means) * 2 >= len(CDN_HOSTS):
+                result.cdn_ms = statistics.fmean(host_means)
             if not self._stopped:
                 result.status = Status.DONE
             self._on_update(i, result)

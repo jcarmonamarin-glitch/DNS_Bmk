@@ -18,11 +18,13 @@ Para cada servidor de la lista, en cada ronda:
 - **Fiabilidad**: porcentaje de consultas respondidas correctamente (las que superan el tiempo
   de espera o devuelven SERVFAIL/REFUSED cuentan como perdidas).
 
-Al final de las rondas:
+Además:
 
-- **CDN**: se resuelven sitios servidos por CDN (Google, YouTube, Facebook, Microsoft, Apple,
-  Amazon) con cada servidor y se mide el tiempo de conexión TCP a la IP que devuelve. Un DNS
-  rápido que te manda a un nodo CDN lejano hace que las webs carguen más lento.
+- **CDN**: en cada ronda se resuelve, por turno, uno de varios sitios servidos por CDN
+  (Google, YouTube, Facebook, Microsoft, Apple, Amazon) y al final se mide el tiempo de
+  conexión TCP a todas las IPs recibidas. Un DNS rápido que te manda a un nodo CDN lejano
+  hace que las webs carguen más lento. Hacen falta varias muestras por sitio porque los CDN
+  reparten carga devolviendo IPs distintas en cada consulta, sin que importe el DNS.
 - **Secuestro de NXDOMAIN**: si un servidor devuelve IPs para nombres que no existen
   (normalmente para mostrar publicidad), se marca y no se recomienda.
 

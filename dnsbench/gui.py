@@ -29,14 +29,32 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .engine import Benchmark, Status, check_server, parse_address, recommend
+from .engine import (
+    CATEGORIES,
+    Benchmark,
+    Status,
+    check_server,
+    exclusion_reason,
+    is_hijacking,
+    is_tie,
+    parse_address,
+    recommend,
+    score_servers,
+)
 from .servers import default_server_list, parse_server_lines, with_current_system_servers
 
 # Oro, plata y bronce para los tres servidores recomendados.
 RANK_COLORS = [QColor("#d4a017"), QColor("#9aa4ae"), QColor("#c07a3a")]
 CACHED_COLOR = QColor("#2e9d5b")
 UNCACHED_COLOR = QColor("#3478c6")
+DOTCOM_COLOR = QColor("#8e5bb5")
 DEAD_COLOR = QColor("#c0392b")
+WARNING_COLOR = QColor("#d35400")
+CATEGORY_STYLE = {
+    "cached": ("Cacheado", CACHED_COLOR),
+    "uncached": ("No cacheado", UNCACHED_COLOR),
+    "dotcom": (".com", DOTCOM_COLOR),
+}
 
 
 def fmt_ms(value: float | None) -> str:
@@ -85,13 +103,21 @@ class BenchmarkWorker(QObject):
         self._benchmark.stop()
 
 
+def sort_key(s: dict) -> tuple:
+    """Primero el podio en orden, después por puntuación y por último por latencia cacheada."""
+    rank = s.get("rank") or float("inf")
+    score = s.get("score")
+    cached = s["cached"]["median"]
+    return (rank, score is None, score or 0.0, cached is None, cached or 0.0)
+
+
 class BarChart(QWidget):
-    """Gráfica de barras horizontales: latencia media cacheada y no cacheada."""
+    """Gráfica de barras horizontales: mediana de cada tipo de consulta."""
 
     MARGIN = 12
     LEGEND_H = 30
     LABEL_W = 230
-    ROW_H = 36
+    ROW_H = 48
     BADGE_D = 20
 
     def __init__(self):
@@ -99,12 +125,6 @@ class BarChart(QWidget):
         self._rows: list[dict] = []
 
     def set_data(self, summaries: list[dict]) -> None:
-        def sort_key(s):
-            # Primero el podio en orden; después el resto por latencia cacheada.
-            rank = s.get("rank") or float("inf")
-            cached, uncached = s["cached"]["mean"], s["uncached"]["mean"]
-            return (rank, cached is None, cached or 0.0, uncached or float("inf"))
-
         self._rows = sorted(summaries, key=sort_key)
         self.setMinimumHeight(self.MARGIN * 2 + self.LEGEND_H + len(self._rows) * self.ROW_H)
         self.update()
@@ -131,15 +151,15 @@ class BarChart(QWidget):
         value_w = fm.horizontalAdvance("00000.0 ms") + 8
         bar_x = self.MARGIN + self.LABEL_W
         bar_max_w = max(10, width - bar_x - value_w - self.MARGIN)
-        bar_h = (self.ROW_H - 10) / 2
+        bar_h = (self.ROW_H - 10) / len(CATEGORIES)
 
-        means = [
-            s[key]["mean"]
+        medians = [
+            s[key]["median"]
             for s in self._rows
-            for key in ("cached", "uncached")
-            if s[key]["mean"] is not None
+            for key in CATEGORIES
+            if s[key]["median"] is not None
         ]
-        max_value = max(means, default=1.0)
+        max_value = max(medians, default=1.0)
 
         top = self.MARGIN + self.LEGEND_H
         for n, s in enumerate(self._rows):
@@ -163,7 +183,7 @@ class BarChart(QWidget):
                 label,
             )
 
-            if s["cached"]["mean"] is None and s["uncached"]["mean"] is None:
+            if all(s[key]["median"] is None for key in CATEGORIES):
                 p.setPen(DEAD_COLOR if s["status"] == Status.DEAD else muted_color)
                 p.drawText(
                     QRectF(bar_x, row_top, bar_max_w, self.ROW_H),
@@ -172,9 +192,18 @@ class BarChart(QWidget):
                 )
                 continue
 
+            if is_hijacking(s):
+                p.setPen(WARNING_COLOR)
+                p.drawText(
+                    QRectF(label_x, row_top + self.ROW_H - 16, label_w, 16),
+                    Qt.AlignVCenter | Qt.AlignLeft,
+                    "⚠ Secuestra NXDOMAIN",
+                )
+
             p.setFont(small_font)
-            for k, (key, color) in enumerate((("cached", CACHED_COLOR), ("uncached", UNCACHED_COLOR))):
-                value = s[key]["mean"]
+            for k, key in enumerate(CATEGORIES):
+                color = CATEGORY_STYLE[key][1]
+                value = s[key]["median"]
                 if value is None:
                     continue
                 bar_y = row_top + 5 + k * bar_h
@@ -204,7 +233,8 @@ class BarChart(QWidget):
         x = self.MARGIN
         y = self.MARGIN
         fm = p.fontMetrics()
-        for text, color in (("Cacheado (media)", CACHED_COLOR), ("No cacheado (media)", UNCACHED_COLOR)):
+        for label, color in CATEGORY_STYLE.values():
+            text = f"{label} (mediana)"
             p.fillRect(QRectF(x, y + 4, 14, 14), color)
             p.setPen(text_color)
             p.drawText(QRectF(x + 20, y, 200, 22), Qt.AlignVCenter | Qt.AlignLeft, text)
@@ -486,20 +516,31 @@ class ServerList(QWidget):
             self.check_requested.emit()
 
 
+# (título, explicación que se muestra al pasar el ratón por la cabecera)
 RESULT_COLUMNS = [
-    "Top",
-    "Servidor",
-    "Dirección",
-    "Estado",
-    "Cacheado\nmedia (ms)",
-    "Cacheado\nmín",
-    "Cacheado\nmáx",
-    "No cacheado\nmedia (ms)",
-    "No cacheado\nmín",
-    "No cacheado\nmáx",
-    "Fiabilidad",
+    ("Top", "Los 3 servidores recomendados. Al ordenar por esta columna, el resto va por puntuación."),
+    ("Servidor", ""),
+    ("Dirección", ""),
+    ("Estado", ""),
+    ("Puntuación\n(ms)", "Tiempo estimado que cuesta el servidor al navegar; menos es mejor.\n"
+     "Combina, por tipo de consulta, (mediana + p90) / 2 más 1 s por cada consulta perdida,\n"
+     "con pesos 60 % cacheado, 25 % no cacheado y 15 % .com, y suma el tiempo hasta el CDN."),
+    ("Cacheado\nmediana", "Mediana (ms) de dominios populares que ya están en la caché del servidor:\n"
+     "sobre todo, la distancia de red hasta él."),
+    ("Cacheado\np90", "El 90 % de las consultas cacheadas tardó esto o menos (ms)."),
+    ("No cacheado\nmediana", "Mediana (ms) de subdominios aleatorios: el servidor tiene que preguntar\n"
+     "al autoritativo del dominio."),
+    ("No cacheado\np90", "El 90 % de las consultas no cacheadas tardó esto o menos (ms)."),
+    (".com\nmediana", "Mediana (ms) de dominios .com aleatorios inexistentes: el servidor tiene que\n"
+     "preguntar a los servidores de .com."),
+    (".com\np90", "El 90 % de las consultas .com tardó esto o menos (ms)."),
+    ("CDN\n(ms)", "Tiempo medio de conexión a los servidores web (Google, YouTube, Facebook,\n"
+     "Microsoft, Apple, Amazon) a los que te envía este DNS. Un DNS lejano o que no\n"
+     "localiza bien al usuario te manda a nodos más lejanos y las webs cargan más lento."),
+    ("Fiabilidad", "Porcentaje de consultas respondidas correctamente a tiempo."),
+    ("Observaciones", "Por qué un servidor no entra en el top."),
 ]
-SORT_COLUMN = 0  # top 3 y después por latencia cacheada
+SORT_COLUMN = 0  # top 3 y después por puntuación
 
 
 class MainWindow(QMainWindow):
@@ -522,8 +563,11 @@ class MainWindow(QMainWindow):
 
         self.queries_spin = QSpinBox()
         self.queries_spin.setRange(5, 500)
-        self.queries_spin.setValue(int(self._settings.value("queries", 20)))
-        self.queries_spin.setToolTip("Consultas cacheadas y no cacheadas que se envían a cada servidor")
+        self.queries_spin.setValue(int(self._settings.value("queries", 30)))
+        self.queries_spin.setToolTip(
+            "Rondas por servidor. En cada una se envía una consulta cacheada, una no cacheada\n"
+            "y una .com. Más rondas dan resultados más estables (GRC usa 50)."
+        )
         self.timeout_spin = QSpinBox()
         self.timeout_spin.setRange(250, 10000)
         self.timeout_spin.setSingleStep(250)
@@ -561,13 +605,16 @@ class MainWindow(QMainWindow):
         chart_scroll.setWidget(self.chart)
 
         self.results_table = QTableWidget(0, len(RESULT_COLUMNS))
-        self.results_table.setHorizontalHeaderLabels(RESULT_COLUMNS)
+        for col, (title, tip) in enumerate(RESULT_COLUMNS):
+            header_item = QTableWidgetItem(title)
+            header_item.setToolTip(tip)
+            self.results_table.setHorizontalHeaderItem(col, header_item)
         self.results_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.results_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.results_table.verticalHeader().setVisible(False)
         header = self.results_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setStretchLastSection(True)
 
         tabs = QTabWidget()
         tabs.addTab(chart_scroll, "Gráfica")
@@ -676,12 +723,21 @@ class MainWindow(QMainWindow):
                 self.server_list.set_status(s["address"], None)
 
         cancelled = any(s["status"] == Status.CANCELLED for s in self._summaries)
-        # Con una prueba detenida a medias los datos no son comparables: sin top 3.
+        # Con una prueba detenida a medias los datos no son comparables: sin
+        # puntuación ni top 3.
         top = [] if cancelled else recommend(self._summaries)
-        for rank, index in enumerate(top, start=1):
-            self._summaries[index] = {**self._summaries[index], "rank": rank}
-            # La ordenación sigue desactivada: la fila coincide con el índice.
-            self._fill_row(index, self._summaries[index])
+        if not cancelled:
+            scores = score_servers(self._summaries)
+            ranks = {index: rank for rank, index in enumerate(top, start=1)}
+            for i, s in enumerate(self._summaries):
+                self._summaries[i] = {
+                    **s,
+                    "score": scores[i],
+                    "rank": ranks.get(i),
+                    "note": exclusion_reason(s) or "",
+                }
+                # La ordenación sigue desactivada: la fila coincide con el índice.
+                self._fill_row(i, self._summaries[i])
         self.chart.set_data(self._summaries)
 
         self.results_table.setSortingEnabled(True)
@@ -693,10 +749,16 @@ class MainWindow(QMainWindow):
             podium = " · ".join(
                 f"{rank}º {server_label(self._summaries[i])}" for rank, i in enumerate(top, start=1)
             )
-            self.statusBar().showMessage(f"Prueba completada · Recomendados: {podium}")
-        elif any(s["cached"]["mean"] is not None for s in self._summaries):
+            message = f"Prueba completada · Recomendados: {podium}"
+            if len(top) > 1:
+                best, second = (self._summaries[i]["score"] for i in top[:2])
+                if is_tie(best, second):
+                    message += " · 1º y 2º empatados: la diferencia está dentro del margen de error"
+            self.statusBar().showMessage(message)
+        elif any(s["cached"]["median"] is not None for s in self._summaries):
             self.statusBar().showMessage(
-                "Prueba completada: ningún servidor alcanza la fiabilidad mínima para recomendarlo"
+                "Prueba completada: ningún servidor cumple los requisitos para recomendarlo "
+                "(mira la columna «Observaciones» de la tabla)"
             )
         else:
             self.statusBar().showMessage("Prueba completada: ningún servidor respondió")
@@ -718,10 +780,18 @@ class MainWindow(QMainWindow):
             status_item.setForeground(DEAD_COLOR)
         reliability = s["reliability"]
         rank = s.get("rank")
-        # Al ordenar por esta columna va primero el podio y después el resto por
-        # latencia cacheada.
-        cached_mean = s["cached"]["mean"]
-        sort_value = rank if rank else (1000 + cached_mean if cached_mean is not None else None)
+        score = s.get("score")
+        # Al ordenar por esta columna va primero el podio, después el resto por
+        # puntuación y por último los excluidos por latencia cacheada.
+        cached_median = s["cached"]["median"]
+        if rank:
+            sort_value = rank
+        elif score is not None:
+            sort_value = 1e6 + score
+        elif cached_median is not None:
+            sort_value = 1e9 + cached_median
+        else:
+            sort_value = None
         rank_item = NumericItem(sort_value, f"{rank}º" if rank else "")
         rank_item.setTextAlignment(Qt.AlignCenter)
         if rank:
@@ -735,15 +805,26 @@ class MainWindow(QMainWindow):
             QTableWidgetItem(s["name"]),
             QTableWidgetItem(s["address"]),
             status_item,
+            NumericItem(score, fmt_ms(score)),
         ]
-        for key in ("cached", "uncached"):
-            for stat in ("mean", "min", "max"):
+        if score is not None:
+            font = items[-1].font()
+            font.setBold(True)
+            items[-1].setFont(font)
+        for key in CATEGORIES:
+            for stat in ("median", "p90"):
                 value = s[key][stat]
                 items.append(NumericItem(value, fmt_ms(value)))
+        items.append(NumericItem(s["cdn_ms"], fmt_ms(s["cdn_ms"])))
         items.append(NumericItem(
             -reliability if reliability is not None else None,  # mayor fiabilidad primero
             f"{reliability:.0f} %" if reliability is not None else "—",
         ))
+        note = s.get("note") or ("Secuestra NXDOMAIN" if is_hijacking(s) else "")
+        note_item = QTableWidgetItem(note)
+        if is_hijacking(s):
+            note_item.setForeground(WARNING_COLOR)
+        items.append(note_item)
         for col, item in enumerate(items):
             if rank and col > 0:
                 item.setBackground(rank_tint(rank))

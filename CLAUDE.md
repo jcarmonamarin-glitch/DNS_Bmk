@@ -25,15 +25,21 @@ python -m venv .venv
 ## Estructura
 
 - `dnsbench/engine.py` — motor sin Qt:
-  - `timed_query()`: consulta A por UDP, devuelve ms o `None` (NOERROR y NXDOMAIN cuentan como respuesta).
+  - `send_query()`: consulta A por UDP, devuelve `Reply(ms, rcode, addresses)` o `None`.
+    `timed_query()` la envuelve (NOERROR y NXDOMAIN cuentan como respuesta).
   - `check_server()`: comprobación rápida de si un servidor responde (consulta DNS, **no** ping ICMP:
     muchos DNS no responden a ICMP y responder a ICMP no prueba que resuelvan).
   - `Benchmark`: precarga la caché con `CACHED_DOMAINS`; marca como muerto un servidor que falla
     las 3 primeras consultas; después hace N rondas intercaladas entre servidores en orden aleatorio
-    (secuencial a propósito, para que las mediciones no se interfieran). Cacheado = dominios populares;
-    no cacheado = subdominio aleatorio de `UNCACHED_ZONES`.
-  - `recommend()`: top 3. Descarta fiabilidad < `MIN_RELIABILITY` (95 %), puntúa
-    `CACHED_WEIGHT` (0,6) × cacheado/mejor + 0,4 × no cacheado/mejor.
+    (secuencial a propósito, para que las mediciones no se interfieran). Cada ronda: cacheado
+    (dominio popular, exige NOERROR con IP), no cacheado (subdominio aleatorio de `UNCACHED_ZONES`)
+    y .com (nombre .com aleatorio). Todos los servidores reciben el mismo dominio/zona en cada ronda.
+    Al final, medición CDN: resuelve `CDN_HOSTS` y mide la conexión TCP:443 a la IP (mínimo de 3,
+    con caché por IP). Una IP devuelta para un nombre inexistente suma a `hijacked`.
+  - `UNCACHED_ZONES` deben ser zonas sin DNSSEC (por la caché NSEC agresiva, RFC 8198) y sin comodín.
+  - `score_servers()` / `recommend()`: coste por tipo = (mediana + p90)/2 + pérdidas × 1000 ms
+    (reintento de Windows); pesos `WEIGHTS` 0,6/0,25/0,15; más `CDN_WEIGHT` × CDN (si falta, el peor).
+    Excluye fiabilidad < 95 % y `hijacked` ≥ 2 (`exclusion_reason()`). `is_tie()`: margen del 5 %.
 - `dnsbench/servers.py`:
   - `PUBLIC_SERVERS`: 50 servidores relevantes para España (públicos verificados + operadores españoles).
     Los DNS de operadores (Movistar, Orange, Vodafone, MásMóvil, Euskaltel) solo responden a sus
@@ -62,7 +68,11 @@ QT_QPA_PLATFORM=offscreen QT_QPA_FONTDIR=C:/Windows/Fonts .venv/Scripts/python -
 - Para esperar al final de una prueba, sondear desde el hilo principal con un `QTimer`
   (p. ej. `start_btn.isEnabled()`); no conectar lambdas a señales del worker, porque se
   ejecutan en el hilo del worker y se cuelga.
-- `w.grab().save("x.png")` para capturas. Guardar y restaurar `QSettings` en los tests.
+- `w.grab().save("x.png")` para capturas. Guardar y restaurar `QSettings` en los tests, y hacerlo
+  **después** de que `app.exec()` vuelva: en Qt 6 `app.quit()` cierra las ventanas y `closeEvent`
+  guarda la lista de la prueba encima de la del usuario (pasó). Más sencillo: anular
+  `w.closeEvent = lambda e: e.accept()`.
+- No existe `.venv` en este equipo; el Python global (3.12) tiene las dependencias.
 
 ## Historial de decisiones
 
@@ -74,7 +84,7 @@ QT_QPA_PLATFORM=offscreen QT_QPA_FONTDIR=C:/Windows/Fonts .venv/Scripts/python -
 ## Pendiente / ideas
 
 - Falta licencia (repo público: sin licencia nadie puede reutilizar el código). Se sugirió MIT.
-- Posible ajuste en la GUI para el peso cacheado ↔ no cacheado y la fiabilidad mínima.
-- Exportar resultados (CSV), empaquetar como .exe (PyInstaller), test "dotcom" como GRC,
-  detección de servidores que secuestran NXDOMAIN, soporte DoH/DoT.
+- Posible ajuste en la GUI para los pesos de la puntuación y la fiabilidad mínima.
+- Exportar resultados (CSV), empaquetar como .exe (PyInstaller), soporte DoH/DoT, comprobar
+  validación DNSSEC y protección contra *DNS rebinding* (como GRC).
 - No hay tests automatizados todavía.

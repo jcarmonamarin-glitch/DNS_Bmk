@@ -10,11 +10,14 @@ from PySide6.QtGui import QColor, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QDialog,
+    QDialogButtonBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -31,6 +34,8 @@ from PySide6.QtWidgets import (
 
 from .engine import (
     CATEGORIES,
+    FINALISTS,
+    QUALIFYING_FRACTION,
     Benchmark,
     Status,
     check_server,
@@ -41,6 +46,7 @@ from .engine import (
     recommend,
     score_servers,
 )
+from .sources import ADGUARD_PAGE, Candidate, fetch_adguard_providers
 from .servers import default_server_list, parse_server_lines, with_current_system_servers
 
 # Oro, plata y bronce para los tres servidores recomendados.
@@ -80,9 +86,11 @@ class BenchmarkWorker(QObject):
 
     progress = Signal(int, int)
     server_updated = Signal(int, object)
+    message = Signal(str)
     finished = Signal()
 
-    def __init__(self, servers: list[tuple[str, str]], queries: int, timeout: float):
+    def __init__(self, servers: list[tuple[str, str]], queries: int, timeout: float,
+                 protected: list[int]):
         super().__init__()
         self._benchmark = Benchmark(
             servers,
@@ -90,6 +98,8 @@ class BenchmarkWorker(QObject):
             timeout=timeout,
             on_update=lambda i, result: self.server_updated.emit(i, result.summary()),
             on_progress=self.progress.emit,
+            on_message=self.message.emit,
+            protected=protected,
         )
 
     def initial_summaries(self) -> list[dict]:
@@ -296,6 +306,7 @@ class ServerList(QWidget):
     ALIVE, DEAD = "alive", "dead"
 
     check_requested = Signal()
+    import_requested = Signal()
     checking_changed = Signal(bool)
 
     def __init__(self):
@@ -333,6 +344,10 @@ class ServerList(QWidget):
         self.remove_dead_btn.setToolTip("Quita de la lista los servidores que no han respondido")
         self.remove_dead_btn.setEnabled(False)
         self.remove_dead_btn.clicked.connect(self._remove_dead)
+        import_btn = QPushButton("Importar de AdGuard…")
+        import_btn.setToolTip("Descarga la lista de proveedores DNS conocidos que mantiene AdGuard\n"
+                              "y deja elegir cuáles añadir")
+        import_btn.clicked.connect(self.import_requested)
 
         edit_buttons = QHBoxLayout()
         for btn in (add_btn, remove_btn, all_btn, none_btn, reset_btn):
@@ -340,6 +355,7 @@ class ServerList(QWidget):
         check_buttons = QHBoxLayout()
         check_buttons.addWidget(self.check_btn)
         check_buttons.addWidget(self.remove_dead_btn)
+        check_buttons.addWidget(import_btn)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -492,6 +508,26 @@ class ServerList(QWidget):
         self.table.blockSignals(False)
         self._set_status_item(row, "", None)
 
+    def add_servers(self, servers: list[tuple[str, str, float | None]]) -> int:
+        """Añade (nombre, IP, ms de la comprobación) que no estén ya en la lista.
+
+        Devuelve cuántos se han añadido.
+        """
+        existing = {parse_address(s["address"]) for s in self.servers()}
+        added = 0
+        for name, address, ms in servers:
+            if address in existing:
+                continue
+            existing.add(address)
+            self._append(name, address)
+            if ms is not None:
+                self._set_status_item(self.table.rowCount() - 1, f"✓ {ms:.0f} ms", self.ALIVE)
+            added += 1
+        if added:
+            self.table.scrollToBottom()
+        self._update_remove_dead_btn()
+        return added
+
     def _add_dialog(self) -> None:
         text, ok = QInputDialog.getMultiLineText(
             self,
@@ -539,6 +575,210 @@ class ServerList(QWidget):
             self.check_requested.emit()
 
 
+class ImportWorker(QObject):
+    """Descarga la lista de AdGuard y comprueba qué servidores responden."""
+
+    loaded = Signal(object)  # list[Candidate]
+    failed = Signal(str)
+    result = Signal(str, object)
+    finished = Signal()
+
+    def __init__(self, exclude: set[str], timeout: float):
+        super().__init__()
+        self._exclude = exclude
+        self._timeout = timeout
+        self._stopped = False
+
+    def stop(self) -> None:
+        self._stopped = True
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            candidates = fetch_adguard_providers()
+        except (OSError, ValueError) as error:
+            self.failed.emit(str(error))
+            self.finished.emit()
+            return
+        candidates = [c for c in candidates if c.address not in self._exclude]
+        self.loaded.emit(candidates)
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            futures = {pool.submit(check_server, c.address, self._timeout): c.address
+                       for c in candidates}
+            for future in as_completed(futures):
+                if self._stopped:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    break
+                self.result.emit(futures[future], future.result())
+        self.finished.emit()
+
+
+class ImportDialog(QDialog):
+    """Lista de servidores de AdGuard para elegir cuáles añadir.
+
+    Se marcan de entrada los que responden rápido, no filtran y no son servidores
+    personales (de una sola persona, con menos garantías de continuidad).
+    """
+
+    NAME_COL, ADDRESS_COL, SECTION_COL, FILTER_COL, STATUS_COL = range(5)
+    # Respuesta máxima para marcar un servidor de entrada. Desde España los DNS
+    # europeos responden en unas decenas de ms; los de Asia o América, en 100 o más.
+    PRESELECT_MAX_MS = 80
+    FILTER_TEXT = {True: "Sí", False: "No", None: "?"}
+
+    def __init__(self, parent: QWidget, exclude: set[str], timeout: float):
+        super().__init__(parent)
+        self.setWindowTitle("Importar servidores de AdGuard")
+        self.resize(820, 600)
+        self._candidates: dict[str, Candidate] = {}
+        self._ms: dict[str, float | None] = {}
+        self._rows: dict[str, int] = {}
+
+        self.info = QLabel(f'Descargando la lista de <a href="{ADGUARD_PAGE}">proveedores DNS '
+                           f'conocidos de AdGuard</a>…')
+        self.info.setOpenExternalLinks(True)
+        self.info.setWordWrap(True)
+
+        self.table = QTableWidget(0, 5)
+        headers = [
+            ("Nombre", ""),
+            ("Dirección IP", ""),
+            ("Tipo", "Global: anycast con servidores en muchos países\n"
+                     "Regional: pensado para un país o zona\n"
+                     "Personal: mantenido por una persona; menos garantías de continuidad"),
+            ("Filtra", "Si bloquea anuncios, malware o contenido adulto, según su nombre.\n"
+                       "«?» si el nombre no lo deja claro. Un DNS que filtra puede dar\n"
+                       "respuestas distintas, así que no se marca de entrada."),
+            ("Respuesta", "Tiempo de respuesta de una consulta de prueba"),
+        ]
+        for col, (title, tip) in enumerate(headers):
+            item = QTableWidgetItem(title)
+            item.setToolTip(tip)
+            self.table.setHorizontalHeaderItem(col, item)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.itemChanged.connect(self._update_add_button)
+
+        all_btn = QPushButton("Todos")
+        all_btn.clicked.connect(lambda: self._check_all(True))
+        none_btn = QPushButton("Ninguno")
+        none_btn.clicked.connect(lambda: self._check_all(False))
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.add_btn = self.buttons.button(QDialogButtonBox.Ok)
+        self.add_btn.setEnabled(False)
+        self.buttons.button(QDialogButtonBox.Cancel).setText("Cancelar")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        bottom = QHBoxLayout()
+        bottom.addWidget(all_btn)
+        bottom.addWidget(none_btn)
+        bottom.addStretch(1)
+        bottom.addWidget(self.buttons)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.info)
+        layout.addWidget(self.table, 1)
+        layout.addLayout(bottom)
+        self._update_add_button()
+
+        self._worker = ImportWorker(exclude, timeout)
+        self._thread = QThread()
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.loaded.connect(self._on_loaded)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.result.connect(self._on_result)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.finished.connect(self._on_finished)
+        self._thread.start()
+
+    def selected(self) -> list[tuple[str, str, float | None]]:
+        """(nombre, IP, ms) de los servidores marcados."""
+        result = []
+        for row in range(self.table.rowCount()):
+            name_item = self.table.item(row, self.NAME_COL)
+            if name_item.checkState() == Qt.Checked:
+                address = self.table.item(row, self.ADDRESS_COL).text()
+                result.append((name_item.text(), address, self._ms.get(address)))
+        return result
+
+    def done(self, result: int) -> None:
+        # Al cerrar (aceptar o cancelar) se para la comprobación que quede pendiente.
+        self._worker.stop()
+        self._thread.wait()
+        super().done(result)
+
+    @Slot(object)
+    def _on_loaded(self, candidates: list[Candidate]) -> None:
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(candidates))
+        for row, c in enumerate(candidates):
+            self._candidates[c.address] = c
+            self._rows[c.address] = row
+            name_item = QTableWidgetItem(c.name)
+            name_item.setFlags(name_item.flags() | Qt.ItemIsUserCheckable)
+            name_item.setCheckState(Qt.Unchecked)
+            items = [
+                name_item,
+                QTableWidgetItem(c.address),
+                QTableWidgetItem(c.section),
+                QTableWidgetItem(self.FILTER_TEXT[c.filtered]),
+                NumericItem(None, "Comprobando…"),
+            ]
+            for col, item in enumerate(items):
+                self.table.setItem(row, col, item)
+        self.table.blockSignals(False)
+        self.table.resizeColumnsToContents()
+        self.info.setText(f'{len(candidates)} servidores IPv4 en la lista de '
+                          f'<a href="{ADGUARD_PAGE}">AdGuard</a> que no tienes ya. '
+                          f'Comprobando cuáles responden…')
+
+    @Slot(str)
+    def _on_failed(self, message: str) -> None:
+        self.info.setText(f"No se ha podido descargar la lista: {message}")
+        self.info.setStyleSheet(f"color: {DEAD_COLOR.name()}")
+
+    @Slot(str, object)
+    def _on_result(self, address: str, ms: float | None) -> None:
+        self._ms[address] = ms
+        row = self._rows[address]
+        c = self._candidates[address]
+        item = NumericItem(ms, f"✓ {ms:.0f} ms" if ms is not None else "✗ Sin respuesta")
+        item.setForeground(CACHED_COLOR if ms is not None else DEAD_COLOR)
+        self.table.setItem(row, self.STATUS_COL, item)
+        preselect = (ms is not None and ms <= self.PRESELECT_MAX_MS
+                     and c.filtered is not True and c.section != "Personal")
+        if preselect:
+            self.table.item(row, self.NAME_COL).setCheckState(Qt.Checked)
+
+    @Slot()
+    def _on_finished(self) -> None:
+        if not self._candidates:
+            return
+        alive = sum(1 for ms in self._ms.values() if ms is not None)
+        self.info.setText(
+            f'{len(self._candidates)} servidores IPv4 en la lista de <a href="{ADGUARD_PAGE}">'
+            f'AdGuard</a> que no tienes ya; responden {alive}. Vienen marcados los que '
+            f'responden en menos de {self.PRESELECT_MAX_MS} ms, no filtran y no son personales.'
+        )
+        # Ya no llegan más resultados: se puede ordenar sin perder la fila de cada IP.
+        self.table.setSortingEnabled(True)
+        self.table.sortItems(self.STATUS_COL, Qt.AscendingOrder)
+
+    def _check_all(self, checked: bool) -> None:
+        state = Qt.Checked if checked else Qt.Unchecked
+        for row in range(self.table.rowCount()):
+            self.table.item(row, self.NAME_COL).setCheckState(state)
+
+    def _update_add_button(self, *args) -> None:
+        count = len(self.selected())
+        self.add_btn.setText(f"Añadir {count}" if count else "Añadir")
+        self.add_btn.setEnabled(count > 0)
+
+
 # (título, explicación que se muestra al pasar el ratón por la cabecera)
 RESULT_COLUMNS = [
     ("Top", "Los 3 servidores recomendados. Al ordenar por esta columna, el resto va por puntuación."),
@@ -584,6 +824,7 @@ class MainWindow(QMainWindow):
         if columns is not None:
             self.server_list.table.horizontalHeader().restoreState(columns)
         self.server_list.check_requested.connect(self._check_servers)
+        self.server_list.import_requested.connect(self._import_servers)
         self.server_list.checking_changed.connect(self._on_checking_changed)
         servers_box = QGroupBox("Servidores DNS")
         QVBoxLayout(servers_box).addWidget(self.server_list)
@@ -593,7 +834,9 @@ class MainWindow(QMainWindow):
         self.queries_spin.setValue(int(self._settings.value("queries", 30)))
         self.queries_spin.setToolTip(
             "Rondas por servidor. En cada una se envía una consulta cacheada, una no cacheada\n"
-            "y una .com. Más rondas dan resultados más estables (GRC usa 50)."
+            "y una .com. Más rondas dan resultados más estables (GRC usa 50).\n\n"
+            f"Con muchos servidores, tras el {QUALIFYING_FRACTION:.0%} de las rondas solo siguen\n"
+            f"los {FINALISTS} mejores (y el DNS del sistema); los demás quedan descartados."
         )
         self.timeout_spin = QSpinBox()
         self.timeout_spin.setRange(250, 10000)
@@ -660,6 +903,13 @@ class MainWindow(QMainWindow):
 
     # --- Comprobación de servidores ---
 
+    def _import_servers(self) -> None:
+        existing = {parse_address(s["address"]) for s in self.server_list.servers()}
+        dialog = ImportDialog(self, existing, self.timeout_spin.value() / 1000)
+        if dialog.exec() == QDialog.Accepted:
+            added = self.server_list.add_servers(dialog.selected())
+            self.statusBar().showMessage(f"Añadidos {added} servidores de la lista de AdGuard")
+
     def _check_servers(self) -> None:
         self.statusBar().showMessage("Comprobando qué servidores responden…")
         self.server_list.check(self.timeout_spin.value() / 1000)
@@ -699,8 +949,14 @@ class MainWindow(QMainWindow):
         if self._thread is not None:
             self._thread.wait()
 
+        # El DNS del sistema pasa siempre la clasificación previa: es la referencia
+        # para saber si merece la pena cambiar.
+        protected = [i for i, s in enumerate(selected) if s.get("system")]
         self._worker = BenchmarkWorker(
-            targets, queries=self.queries_spin.value(), timeout=self.timeout_spin.value() / 1000
+            targets,
+            queries=self.queries_spin.value(),
+            timeout=self.timeout_spin.value() / 1000,
+            protected=protected,
         )
         self._summaries = self._worker.initial_summaries()
         self._reset_results_table()
@@ -712,6 +968,7 @@ class MainWindow(QMainWindow):
         self._thread.started.connect(self._worker.run)
         self._worker.server_updated.connect(self._on_server_updated)
         self._worker.progress.connect(self._on_progress)
+        self._worker.message.connect(self.statusBar().showMessage)
         self._worker.finished.connect(self._thread.quit)
         self._worker.finished.connect(self._on_finished)
         self._set_running(True)
@@ -807,6 +1064,8 @@ class MainWindow(QMainWindow):
         status_item = QTableWidgetItem(s["status"])
         if s["status"] == Status.DEAD:
             status_item.setForeground(DEAD_COLOR)
+        elif s["status"] == Status.ELIMINATED:
+            status_item.setForeground(self.palette().color(QPalette.PlaceholderText))
         reliability = s["reliability"]
         rank = s.get("rank")
         score = s.get("score")

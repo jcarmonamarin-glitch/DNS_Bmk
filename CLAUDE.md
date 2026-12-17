@@ -38,6 +38,12 @@ python -m venv .venv
     la conexión TCP:443 a todas (mínimo de 3, caché por IP) y hace media por sitio y luego entre
     sitios. Una sola resolución por sitio no sirve: Google alterna IPs a 10 y 20 ms al azar y eso
     decidía el top (pasó: DNS4EU ganaba al DNS del sistema, mejor en todo lo demás). Una IP devuelta para un nombre inexistente suma a `hijacked`.
+  - Clasificación previa: con ≥ `MIN_SERVERS_FOR_CUT` vivos, tras el 30 % de las rondas
+    (`qualifying_rounds()`, mínimo 6 para cubrir todos los `CDN_HOSTS`) se mide el CDN con las IPs
+    recogidas y `select_finalists()` deja los 10 mejores por puntuación completa + empatados con el
+    10.º + `protected` (la GUI pasa el DNS del sistema). Los demás quedan `Status.ELIMINATED`
+    con datos provisionales y fuera del top. Los finalistas **conservan** sus muestras (no se
+    reinicia); la caché de RTT hace que la medición CDN final solo mida IPs nuevas.
   - `UNCACHED_ZONES` deben ser zonas sin DNSSEC (por la caché NSEC agresiva, RFC 8198) y sin comodín.
   - `score_servers()` / `recommend()`: coste por tipo = (mediana + p90)/2 + pérdidas × 1000 ms
     (reintento de Windows); pesos `WEIGHTS` 0,6/0,25/0,15; más `CDN_WEIGHT` × CDN (si falta, el peor).
@@ -52,7 +58,16 @@ python -m venv .venv
     adaptadores desconectados (pasó con 10.128.118.219). Se descartan IPv6 link-local y fec0::/10.
   - Las entradas del sistema llevan `"system": True` y se regeneran en cada arranque
     (`with_current_system_servers`).
+- `dnsbench/sources.py` (sin Qt): descarga la página «Known DNS Providers» de AdGuard
+  (Markdown en GitHub, `AdguardTeam/KnowledgeBaseDNS`) y saca las filas `| DNS, IPv4 |`
+  con proveedor (`###`), variante (`####`) y sección (Global/Regional/Personal). `filtered` se
+  deduce del nombre (heurística; `None` = no se sabe). Elegida porque es la única fuente mantenida
+  con IPs UDP/53; DNSCrypt solo trae DoH/DNSCrypt. Sin licencia: se descarga, no se copia al repo.
+  De momento solo IPv4.
 - `dnsbench/gui.py`:
+  - `ImportDialog` («Importar de AdGuard…»): descarga, quita las IPs que ya están en la lista,
+    las comprueba (16 hilos) y marca de entrada las que responden en ≤ 80 ms, no filtran y no son
+    personales.
   - `ServerList`: lista editable con columna Estado, comprobación automática al arrancar
     (`CheckWorker`, 16 hilos) y botón «Borrar muertos».
   - `BenchmarkWorker` en `QThread`; `BarChart` dibujada a mano con QPainter; tabla ordenable.

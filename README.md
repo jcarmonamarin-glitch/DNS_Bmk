@@ -48,6 +48,18 @@ secuestran NXDOMAIN. Si el 1º y el 2º difieren menos de un 5 %, se avisa de qu
 empatados: medir dos veces el mismo servidor da diferencias de ese orden. El motivo por el que
 un servidor queda fuera aparece en la columna «Observaciones».
 
+El podio tiene como mucho una IP por servicio: las dos IPs de un mismo servicio (primaria y
+secundaria, p. ej. 86.54.11.13 y 86.54.11.213 de DNS4EU) suelen dar casi lo mismo, así que la
+tarjeta muestra la mejor y, al lado, la otra para usarla como DNS secundario. Se agrupan por
+nombre en la lista.
+
+### Clasificación
+
+Con muchos servidores, la prueba tiene dos fases: todos hacen las **pre-consultas** y solo los
+10 mejores (más los empatados con el décimo y el DNS del sistema) pasan a la **final**, donde
+empiezan de cero con el número de **consultas** indicado. Con 0 pre-consultas no hay
+clasificación.
+
 Metodología basada en [GRC DNS Benchmark](https://www.grc.com/dns/benchmark.htm) (cacheado,
 no cacheado, .com, detección de secuestro de NXDOMAIN), el uso de percentiles para la latencia
 de cola de [ISC](https://www.isc.org/blogs/bind-resolver-performance-november-2023) y estudios
@@ -65,10 +77,16 @@ sobre cómo el DNS elegido afecta al nodo CDN asignado
 - Comprobación al arrancar de qué servidores responden, y botón «Borrar muertos» para
   quitarlos antes de la prueba.
 - Añadir varios servidores a la vez pegando una IP por línea (IPv4 e IPv6).
+- Importar servidores de la lista de [proveedores DNS conocidos de AdGuard](https://adguard-dns.io/kb/general/dns-providers/)
+  (IPv4), comprobando antes cuáles responden.
+- Clasificación previa para descartar los lentos y centrar la prueba en los 10 mejores.
+- Progreso por fases (clasificación y final), con una marca por ronda y tiempo restante.
 - Gráfica de barras comparativa y tabla ordenable con puntuación, mediana, p90, CDN,
-  fiabilidad y observaciones (pasa el ratón por las cabeceras para ver qué significa cada una).
-- Top 3 de servidores recomendados (oro, plata y bronce) al terminar la prueba.
-- La lista y las opciones se guardan entre sesiones.
+  fiabilidad y observaciones (pasa el ratón por las cabeceras o por las filas para ver detalles).
+- Podio con los 3 servicios recomendados (oro, plata y bronce) y su comparación con el DNS
+  que usas ahora.
+- Tema claro y oscuro que sigue al del sistema.
+- La lista, las opciones y el tamaño de la ventana se guardan entre sesiones.
 
 ## Instalación y uso
 
@@ -85,12 +103,24 @@ pip install -r requirements.txt
 python main.py
 ```
 
+### Ejecutable para Windows
+
+```bash
+pip install pyinstaller
+python build_exe.py
+```
+
+Genera `dist/DNS Benchmark.exe`, un único fichero que no necesita Python instalado.
+
 ## Estructura
 
 - `dnsbench/engine.py`: motor de pruebas (sin dependencias de la interfaz).
 - `dnsbench/servers.py`: lista predefinida y lectura de listas de servidores.
-- `dnsbench/gui.py`: interfaz gráfica.
-- `main.py`: punto de entrada.
+- `dnsbench/sources.py`: descarga de la lista de proveedores de AdGuard.
+- `dnsbench/gui.py`: ventana principal, lista de servidores e importación.
+- `dnsbench/widgets.py`: progreso, podio y gráfica (dibujados a mano).
+- `dnsbench/theme.py`: tema claro/oscuro, hoja de estilo e iconos.
+- `main.py`: punto de entrada; `build_exe.py`: empaquetado con PyInstaller.
 
 ## Contribuir
 

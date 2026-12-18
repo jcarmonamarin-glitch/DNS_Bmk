@@ -5,37 +5,38 @@ import json
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from PySide6.QtCore import QObject, QRectF, QSettings, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QPainter, QPalette
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from . import theme
 from .engine import (
     CATEGORIES,
     FINALISTS,
-    QUALIFYING_FRACTION,
+    RECOMMENDED_PRE_QUERIES,
     Benchmark,
     Status,
     check_server,
@@ -43,42 +44,54 @@ from .engine import (
     is_hijacking,
     is_tie,
     parse_address,
+    provider_groups,
+    provider_key,
     recommend,
     score_servers,
 )
-from .sources import ADGUARD_PAGE, Candidate, fetch_adguard_providers
 from .servers import default_server_list, parse_server_lines, with_current_system_servers
-
-# Oro, plata y bronce para los tres servidores recomendados.
-RANK_COLORS = [QColor("#d4a017"), QColor("#9aa4ae"), QColor("#c07a3a")]
-CACHED_COLOR = QColor("#2e9d5b")
-UNCACHED_COLOR = QColor("#3478c6")
-DOTCOM_COLOR = QColor("#8e5bb5")
-CDN_COLOR = QColor("#e08a1e")
-DEAD_COLOR = QColor("#c0392b")
-WARNING_COLOR = QColor("#d35400")
-CATEGORY_STYLE = {
-    "cached": ("Cacheado", CACHED_COLOR),
-    "uncached": ("No cacheado", UNCACHED_COLOR),
-    "dotcom": (".com", DOTCOM_COLOR),
-}
-
-
-def fmt_ms(value: float | None) -> str:
-    return f"{value:.1f}" if value is not None else "—"
+from .sources import ADGUARD_PAGE, Candidate, fetch_adguard_providers
+from .widgets import (
+    RANK_ROLE,
+    STATUS_TONE,
+    TONE_ROLE,
+    BarChart,
+    Card,
+    Podium,
+    ProgressPanel,
+    ResultsDelegate,
+    ToneDelegate,
+    fmt_ms,
+    server_label,
+)
 
 
-def rank_tint(rank: int) -> QColor:
-    """Color de fondo suave para la fila de un servidor recomendado (rank empieza en 1)."""
-    color = QColor(RANK_COLORS[rank - 1])
-    color.setAlpha(60)
-    return color
+def set_tone(item: QTableWidgetItem, tone: str | None) -> QTableWidgetItem:
+    item.setData(TONE_ROLE, tone)
+    return item
 
 
-def server_label(summary: dict) -> str:
-    if summary["name"] == summary["address"]:
-        return summary["address"]
-    return f'{summary["name"]}  ({summary["address"]})'
+def bold(item: QTableWidgetItem) -> QTableWidgetItem:
+    font = QFont(item.font())
+    font.setWeight(QFont.DemiBold)
+    item.setFont(font)
+    return item
+
+
+def style_table(table: QTableWidget, row_height: int = 32) -> None:
+    """Aspecto común de las tablas: sin rejilla, filas alternas y altura cómoda."""
+    table.setShowGrid(False)
+    table.setAlternatingRowColors(True)
+    table.verticalHeader().setVisible(False)
+    table.verticalHeader().setDefaultSectionSize(row_height)
+    table.setSelectionBehavior(QAbstractItemView.SelectRows)
+    table.setFocusPolicy(Qt.NoFocus)
+    table.setWordWrap(False)
+    header = table.horizontalHeader()
+    header.setSectionResizeMode(QHeaderView.Interactive)
+    header.setStretchLastSection(True)
+    header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    header.setHighlightSections(False)
 
 
 class BenchmarkWorker(QObject):
@@ -87,18 +100,21 @@ class BenchmarkWorker(QObject):
     progress = Signal(int, int)
     server_updated = Signal(int, object)
     message = Signal(str)
+    phase = Signal(str, int, int, int, int)
     finished = Signal()
 
     def __init__(self, servers: list[tuple[str, str]], queries: int, timeout: float,
-                 protected: list[int]):
+                 pre_queries: int, protected: list[int]):
         super().__init__()
         self._benchmark = Benchmark(
             servers,
             queries=queries,
             timeout=timeout,
+            pre_queries=pre_queries,
             on_update=lambda i, result: self.server_updated.emit(i, result.summary()),
             on_progress=self.progress.emit,
             on_message=self.message.emit,
+            on_phase=self.phase.emit,
             protected=protected,
         )
 
@@ -112,155 +128,6 @@ class BenchmarkWorker(QObject):
 
     def stop(self) -> None:
         self._benchmark.stop()
-
-
-def sort_key(s: dict) -> tuple:
-    """Primero el podio en orden, después por puntuación y por último por latencia cacheada."""
-    rank = s.get("rank") or float("inf")
-    score = s.get("score")
-    cached = s["cached"]["median"]
-    return (rank, score is None, score or 0.0, cached is None, cached or 0.0)
-
-
-class BarChart(QWidget):
-    """Gráfica de barras horizontales: mediana de cada tipo de consulta."""
-
-    MARGIN = 12
-    LEGEND_H = 30
-    LABEL_W = 230
-    ROW_H = 60
-    BADGE_D = 20
-
-    def __init__(self):
-        super().__init__()
-        self._rows: list[dict] = []
-
-    def set_data(self, summaries: list[dict]) -> None:
-        self._rows = sorted(summaries, key=sort_key)
-        self.setMinimumHeight(self.MARGIN * 2 + self.LEGEND_H + len(self._rows) * self.ROW_H)
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        pal = self.palette()
-        text_color = pal.color(QPalette.WindowText)
-        muted_color = pal.color(QPalette.PlaceholderText)
-        p.fillRect(self.rect(), pal.color(QPalette.Base))
-
-        if not self._rows:
-            p.setPen(muted_color)
-            p.drawText(self.rect(), Qt.AlignCenter, "Selecciona servidores y pulsa «Iniciar prueba»")
-            return
-
-        width = self.width()
-        fm = p.fontMetrics()
-        self._draw_legend(p, text_color)
-
-        small_font = p.font()
-        small_font.setPointSizeF(small_font.pointSizeF() * 0.85)
-        value_w = fm.horizontalAdvance("00000.0 ms") + 8
-        bar_x = self.MARGIN + self.LABEL_W
-        bar_max_w = max(10, width - bar_x - value_w - self.MARGIN)
-        bar_h = (self.ROW_H - 10) / (len(CATEGORIES) + 1)
-
-        values = [v for s in self._rows for v, _ in self._bars(s) if v is not None]
-        max_value = max(values, default=1.0)
-
-        top = self.MARGIN + self.LEGEND_H
-        for n, s in enumerate(self._rows):
-            row_top = top + n * self.ROW_H
-            rank = s.get("rank")
-            if rank:
-                p.fillRect(QRectF(0, row_top, width, self.ROW_H), rank_tint(rank))
-            elif n % 2:
-                p.fillRect(QRectF(0, row_top, width, self.ROW_H), pal.color(QPalette.AlternateBase))
-
-            p.setFont(self.font())
-            if rank:
-                self._draw_badge(p, self.MARGIN, row_top + (self.ROW_H - self.BADGE_D) / 2, rank)
-            p.setPen(text_color)
-            label_x = self.MARGIN + self.BADGE_D + 6
-            label_w = self.LABEL_W - (label_x - self.MARGIN) - 10
-            label = fm.elidedText(server_label(s), Qt.ElideRight, label_w)
-            p.drawText(
-                QRectF(label_x, row_top + 4, label_w, self.ROW_H / 2 - 4),
-                Qt.AlignBottom | Qt.AlignLeft,
-                label,
-            )
-
-            if all(s[key]["median"] is None for key in CATEGORIES):
-                p.setPen(DEAD_COLOR if s["status"] == Status.DEAD else muted_color)
-                p.drawText(
-                    QRectF(bar_x, row_top, bar_max_w, self.ROW_H),
-                    Qt.AlignVCenter | Qt.AlignLeft,
-                    s["status"],
-                )
-                continue
-
-            # Segunda línea: el aviso de secuestro o la puntuación que decide el puesto.
-            second_line = ""
-            if is_hijacking(s):
-                p.setPen(WARNING_COLOR)
-                second_line = "⚠ Secuestra NXDOMAIN"
-            elif s.get("score") is not None:
-                p.setPen(muted_color)
-                second_line = f"Puntuación: {s['score']:.1f} ms"
-            elif s.get("note"):
-                p.setPen(muted_color)
-                second_line = s["note"]
-            if second_line:
-                p.drawText(
-                    QRectF(label_x, row_top + self.ROW_H / 2 + 2, label_w, self.ROW_H / 2 - 6),
-                    Qt.AlignTop | Qt.AlignLeft,
-                    fm.elidedText(second_line, Qt.ElideRight, label_w),
-                )
-
-            p.setFont(small_font)
-            for k, (value, color) in enumerate(self._bars(s)):
-                if value is None:
-                    continue
-                bar_y = row_top + 5 + k * bar_h
-                bar_w = max(2.0, value / max_value * bar_max_w)
-                p.fillRect(QRectF(bar_x, bar_y, bar_w, bar_h - 1), color)
-                p.setPen(text_color)
-                p.drawText(
-                    QRectF(bar_x + bar_w + 4, bar_y, value_w, bar_h),
-                    Qt.AlignVCenter | Qt.AlignLeft,
-                    f"{value:.1f} ms",
-                )
-
-    @staticmethod
-    def _bars(s: dict) -> list[tuple[float | None, QColor]]:
-        """Valor y color de cada barra de un servidor: medianas y tiempo hasta el CDN."""
-        bars = [(s[key]["median"], CATEGORY_STYLE[key][1]) for key in CATEGORIES]
-        bars.append((s["cdn_ms"], CDN_COLOR))
-        return bars
-
-    def _draw_badge(self, p: QPainter, x: float, y: float, rank: int) -> None:
-        """Círculo de color con el puesto del servidor recomendado."""
-        p.setPen(Qt.NoPen)
-        p.setBrush(RANK_COLORS[rank - 1])
-        p.drawEllipse(QRectF(x, y, self.BADGE_D, self.BADGE_D))
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QColor("white"))
-        font = p.font()
-        font.setBold(True)
-        p.setFont(font)
-        p.drawText(QRectF(x, y, self.BADGE_D, self.BADGE_D), Qt.AlignCenter, str(rank))
-        p.setFont(self.font())
-
-    def _draw_legend(self, p: QPainter, text_color: QColor) -> None:
-        x = self.MARGIN
-        y = self.MARGIN
-        fm = p.fontMetrics()
-        legend = [(f"{label} (mediana)", color) for label, color in CATEGORY_STYLE.values()]
-        legend.append(("Conexión al CDN asignado", CDN_COLOR))
-        for text, color in legend:
-            p.fillRect(QRectF(x, y + 4, 14, 14), color)
-            p.setPen(text_color)
-            p.drawText(QRectF(x + 20, y, 200, 22), Qt.AlignVCenter | Qt.AlignLeft, text)
-            x += 20 + fm.horizontalAdvance(text) + 24
 
 
 class NumericItem(QTableWidgetItem):
@@ -314,30 +181,33 @@ class ServerList(QWidget):
         self._check_thread: QThread | None = None
         self._check_worker: CheckWorker | None = None
 
+        # Resumen para la cabecera de la tarjeta («48 de 59 marcados»).
+        self.summary_label = QLabel()
+        self.summary_label.setObjectName("Badge")
+
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["Nombre", "Dirección IP", "Estado"])
-        header = self.table.horizontalHeader()
-        # Columnas redimensionables con el ratón; la última ocupa el espacio que sobra.
-        header.setSectionResizeMode(QHeaderView.Interactive)
-        header.setStretchLastSection(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        style_table(self.table, 30)
+        self.table.setItemDelegate(ToneDelegate(self.table))
         self.table.itemChanged.connect(self._on_item_changed)
 
         add_btn = QPushButton("Añadir…")
         add_btn.setToolTip("Añade uno o varios servidores (una IP por línea)")
         add_btn.clicked.connect(self._add_dialog)
         remove_btn = QPushButton("Quitar")
+        remove_btn.setToolTip("Quita de la lista los servidores seleccionados")
         remove_btn.clicked.connect(self._remove_selected)
         all_btn = QPushButton("Todos")
+        all_btn.setToolTip("Marca todos los servidores")
         all_btn.clicked.connect(lambda: self._check_all(True))
         none_btn = QPushButton("Ninguno")
+        none_btn.setToolTip("Desmarca todos los servidores")
         none_btn.clicked.connect(lambda: self._check_all(False))
         reset_btn = QPushButton("Predefinidos")
         reset_btn.setToolTip("Restaura la lista de DNS predefinida")
         reset_btn.clicked.connect(self._reset)
 
-        self.check_btn = QPushButton("Comprobar servidores")
+        self.check_btn = QPushButton("Comprobar")
         self.check_btn.setToolTip("Envía una consulta DNS a cada servidor para ver cuáles responden")
         self.check_btn.clicked.connect(self.check_requested)
         self.remove_dead_btn = QPushButton("Borrar muertos")
@@ -349,22 +219,34 @@ class ServerList(QWidget):
                               "y deja elegir cuáles añadir")
         import_btn.clicked.connect(self.import_requested)
 
+        # Iconos (se redibujan al cambiar el tema claro/oscuro).
+        self._icon_buttons = [(add_btn, "plus"), (self.check_btn, "refresh"), (import_btn, "download")]
+        self._apply_icons()
+        theme.on_change(self._apply_icons)
+
         edit_buttons = QHBoxLayout()
+        edit_buttons.setSpacing(6)
         for btn in (add_btn, remove_btn, all_btn, none_btn, reset_btn):
             edit_buttons.addWidget(btn)
         check_buttons = QHBoxLayout()
-        check_buttons.addWidget(self.check_btn)
-        check_buttons.addWidget(self.remove_dead_btn)
-        check_buttons.addWidget(import_btn)
+        check_buttons.setSpacing(6)
+        for btn in (self.check_btn, self.remove_dead_btn, import_btn):
+            check_buttons.addWidget(btn)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
         layout.addWidget(self.table)
         layout.addLayout(edit_buttons)
         layout.addLayout(check_buttons)
 
     # Ancho máximo inicial de la columna de nombre, para que quepan la IP y el estado.
     NAME_MAX_W = 200
+
+    def _apply_icons(self) -> None:
+        color = theme.current().text_muted
+        for button, name in self._icon_buttons:
+            button.setIcon(theme.icon(name, color))
 
     def set_servers(self, servers: list[dict]) -> None:
         self.table.setRowCount(0)
@@ -394,6 +276,26 @@ class ServerList(QWidget):
                 server["system"] = True
             result.append(server)
         return result
+
+    def add_servers(self, servers: list[tuple[str, str, float | None]]) -> int:
+        """Añade (nombre, IP, ms de la comprobación) que no estén ya en la lista.
+
+        Devuelve cuántos se han añadido.
+        """
+        existing = {parse_address(s["address"]) for s in self.servers()}
+        added = 0
+        for name, address, ms in servers:
+            if address in existing:
+                continue
+            existing.add(address)
+            self._append(name, address)
+            if ms is not None:
+                self._set_status_item(self.table.rowCount() - 1, f"✓ {ms:.0f} ms", self.ALIVE)
+            added += 1
+        if added:
+            self.table.scrollToBottom()
+        self._update_remove_dead_btn()
+        return added
 
     # --- Comprobación de servidores ---
 
@@ -453,7 +355,7 @@ class ServerList(QWidget):
 
     def _set_checking(self, checking: bool) -> None:
         self.check_btn.setEnabled(not checking)
-        self.check_btn.setText("Comprobando…" if checking else "Comprobar servidores")
+        self.check_btn.setText("Comprobando…" if checking else "Comprobar")
         self.table.setEnabled(not checking)
         self.checking_changed.emit(checking)
 
@@ -465,10 +367,7 @@ class ServerList(QWidget):
         item = QTableWidgetItem(text)
         item.setFlags(item.flags() & ~Qt.ItemIsEditable)
         item.setData(Qt.UserRole, state)
-        if state == self.DEAD:
-            item.setForeground(DEAD_COLOR)
-        elif state == self.ALIVE:
-            item.setForeground(CACHED_COLOR)
+        set_tone(item, {self.DEAD: "danger", self.ALIVE: "success"}.get(state, "muted"))
         self.table.blockSignals(True)
         self.table.setItem(row, self.STATUS_COL, item)
         self.table.blockSignals(False)
@@ -483,12 +382,23 @@ class ServerList(QWidget):
         dead = self.dead_count()
         self.remove_dead_btn.setEnabled(dead > 0)
         self.remove_dead_btn.setText(f"Borrar muertos ({dead})" if dead else "Borrar muertos")
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        total = self.table.rowCount()
+        checked = sum(
+            1 for row in range(total)
+            if self.table.item(row, self.NAME_COL).checkState() == Qt.Checked
+        )
+        self.summary_label.setText(f"{checked} de {total} marcados")
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         # Si se edita la dirección, el estado anterior deja de ser válido.
         if item.column() == self.ADDRESS_COL:
             self._set_status_item(item.row(), "", None)
             self._update_remove_dead_btn()
+        elif item.column() == self.NAME_COL:
+            self._update_summary()
 
     # --- Edición de la lista ---
 
@@ -503,30 +413,11 @@ class ServerList(QWidget):
             # Las entradas del sistema se regeneran en cada arranque.
             name_item.setData(Qt.UserRole, True)
             name_item.setToolTip("DNS que está usando el sistema ahora mismo")
+            bold(name_item)
         self.table.setItem(row, self.NAME_COL, name_item)
-        self.table.setItem(row, self.ADDRESS_COL, QTableWidgetItem(address))
+        self.table.setItem(row, self.ADDRESS_COL, set_tone(QTableWidgetItem(address), "muted"))
         self.table.blockSignals(False)
         self._set_status_item(row, "", None)
-
-    def add_servers(self, servers: list[tuple[str, str, float | None]]) -> int:
-        """Añade (nombre, IP, ms de la comprobación) que no estén ya en la lista.
-
-        Devuelve cuántos se han añadido.
-        """
-        existing = {parse_address(s["address"]) for s in self.servers()}
-        added = 0
-        for name, address, ms in servers:
-            if address in existing:
-                continue
-            existing.add(address)
-            self._append(name, address)
-            if ms is not None:
-                self._set_status_item(self.table.rowCount() - 1, f"✓ {ms:.0f} ms", self.ALIVE)
-            added += 1
-        if added:
-            self.table.scrollToBottom()
-        self._update_remove_dead_btn()
-        return added
 
     def _add_dialog(self) -> None:
         text, ok = QInputDialog.getMultiLineText(
@@ -553,6 +444,7 @@ class ServerList(QWidget):
             )
         if added:
             self.table.scrollToBottom()
+            self._update_summary()
             self.check_requested.emit()
 
     def _remove_selected(self) -> None:
@@ -624,18 +516,21 @@ class ImportDialog(QDialog):
     # Respuesta máxima para marcar un servidor de entrada. Desde España los DNS
     # europeos responden en unas decenas de ms; los de Asia o América, en 100 o más.
     PRESELECT_MAX_MS = 80
-    FILTER_TEXT = {True: "Sí", False: "No", None: "?"}
+    FILTER_TEXT = {True: ("Sí", "warning"), False: ("No", "success"), None: ("?", "muted")}
 
     def __init__(self, parent: QWidget, exclude: set[str], timeout: float):
         super().__init__(parent)
         self.setWindowTitle("Importar servidores de AdGuard")
-        self.resize(820, 600)
+        self.resize(900, 640)
         self._candidates: dict[str, Candidate] = {}
         self._ms: dict[str, float | None] = {}
         self._rows: dict[str, int] = {}
 
+        title = QLabel("Importar de AdGuard")
+        title.setObjectName("CardTitle")
         self.info = QLabel(f'Descargando la lista de <a href="{ADGUARD_PAGE}">proveedores DNS '
                            f'conocidos de AdGuard</a>…')
+        self.info.setObjectName("Muted")
         self.info.setOpenExternalLinks(True)
         self.info.setWordWrap(True)
 
@@ -651,14 +546,12 @@ class ImportDialog(QDialog):
                        "respuestas distintas, así que no se marca de entrada."),
             ("Respuesta", "Tiempo de respuesta de una consulta de prueba"),
         ]
-        for col, (title, tip) in enumerate(headers):
-            item = QTableWidgetItem(title)
+        for col, (header_title, tip) in enumerate(headers):
+            item = QTableWidgetItem(header_title)
             item.setToolTip(tip)
             self.table.setHorizontalHeaderItem(col, item)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        style_table(self.table, 30)
+        self.table.setItemDelegate(ToneDelegate(self.table))
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.itemChanged.connect(self._update_add_button)
 
@@ -668,6 +561,7 @@ class ImportDialog(QDialog):
         none_btn.clicked.connect(lambda: self._check_all(False))
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.add_btn = self.buttons.button(QDialogButtonBox.Ok)
+        self.add_btn.setObjectName("Primary")
         self.add_btn.setEnabled(False)
         self.buttons.button(QDialogButtonBox.Cancel).setText("Cancelar")
         self.buttons.accepted.connect(self.accept)
@@ -679,6 +573,9 @@ class ImportDialog(QDialog):
         bottom.addWidget(self.buttons)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        layout.addWidget(title)
         layout.addWidget(self.info)
         layout.addWidget(self.table, 1)
         layout.addLayout(bottom)
@@ -721,12 +618,13 @@ class ImportDialog(QDialog):
             name_item = QTableWidgetItem(c.name)
             name_item.setFlags(name_item.flags() | Qt.ItemIsUserCheckable)
             name_item.setCheckState(Qt.Unchecked)
+            filter_text, filter_tone = self.FILTER_TEXT[c.filtered]
             items = [
                 name_item,
-                QTableWidgetItem(c.address),
+                set_tone(QTableWidgetItem(c.address), "muted"),
                 QTableWidgetItem(c.section),
-                QTableWidgetItem(self.FILTER_TEXT[c.filtered]),
-                NumericItem(None, "Comprobando…"),
+                set_tone(QTableWidgetItem(filter_text), filter_tone),
+                set_tone(NumericItem(None, "Comprobando…"), "muted"),
             ]
             for col, item in enumerate(items):
                 self.table.setItem(row, col, item)
@@ -739,7 +637,9 @@ class ImportDialog(QDialog):
     @Slot(str)
     def _on_failed(self, message: str) -> None:
         self.info.setText(f"No se ha podido descargar la lista: {message}")
-        self.info.setStyleSheet(f"color: {DEAD_COLOR.name()}")
+        self.info.setObjectName("Error")
+        self.info.style().unpolish(self.info)
+        self.info.style().polish(self.info)
 
     @Slot(str, object)
     def _on_result(self, address: str, ms: float | None) -> None:
@@ -747,7 +647,7 @@ class ImportDialog(QDialog):
         row = self._rows[address]
         c = self._candidates[address]
         item = NumericItem(ms, f"✓ {ms:.0f} ms" if ms is not None else "✗ Sin respuesta")
-        item.setForeground(CACHED_COLOR if ms is not None else DEAD_COLOR)
+        set_tone(item, "success" if ms is not None else "danger")
         self.table.setItem(row, self.STATUS_COL, item)
         preselect = (ms is not None and ms <= self.PRESELECT_MAX_MS
                      and c.filtered is not True and c.section != "Personal")
@@ -785,19 +685,19 @@ RESULT_COLUMNS = [
     ("Servidor", ""),
     ("Dirección", ""),
     ("Estado", ""),
-    ("Puntuación\n(ms)", "Tiempo estimado que cuesta el servidor al navegar; menos es mejor.\n"
+    ("Puntuación", "Tiempo estimado que cuesta el servidor al navegar, en ms; menos es mejor.\n"
      "Combina, por tipo de consulta, (mediana + p90) / 2 más 1 s por cada consulta perdida,\n"
      "con pesos 60 % cacheado, 25 % no cacheado y 15 % .com, y suma el tiempo hasta el CDN."),
-    ("Cacheado\nmediana", "Mediana (ms) de dominios populares que ya están en la caché del servidor:\n"
+    ("Cacheado", "Mediana (ms) de dominios populares que ya están en la caché del servidor:\n"
      "sobre todo, la distancia de red hasta él."),
-    ("Cacheado\np90", "El 90 % de las consultas cacheadas tardó esto o menos (ms)."),
-    ("No cacheado\nmediana", "Mediana (ms) de subdominios aleatorios: el servidor tiene que preguntar\n"
+    ("p90", "El 90 % de las consultas cacheadas tardó esto o menos (ms)."),
+    ("No cacheado", "Mediana (ms) de subdominios aleatorios: el servidor tiene que preguntar\n"
      "al autoritativo del dominio."),
-    ("No cacheado\np90", "El 90 % de las consultas no cacheadas tardó esto o menos (ms)."),
-    (".com\nmediana", "Mediana (ms) de dominios .com aleatorios inexistentes: el servidor tiene que\n"
+    ("p90", "El 90 % de las consultas no cacheadas tardó esto o menos (ms)."),
+    (".com", "Mediana (ms) de dominios .com aleatorios inexistentes: el servidor tiene que\n"
      "preguntar a los servidores de .com."),
-    (".com\np90", "El 90 % de las consultas .com tardó esto o menos (ms)."),
-    ("CDN\n(ms)", "Tiempo medio de conexión a los servidores web (Google, YouTube, Facebook,\n"
+    ("p90", "El 90 % de las consultas .com tardó esto o menos (ms)."),
+    ("CDN", "Tiempo medio de conexión (ms) a los servidores web (Google, YouTube, Facebook,\n"
      "Microsoft, Apple, Amazon) a los que te envía este DNS. Un DNS lejano o que no\n"
      "localiza bien al usuario te manda a nodos más lejanos y las webs cargan más lento."),
     ("Fiabilidad", "Porcentaje de consultas respondidas correctamente a tiempo."),
@@ -810,13 +710,59 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("DNS Benchmark")
-        self.resize(1250, 720)
+        self.resize(1440, 900)
+        self.setMinimumSize(1100, 680)
         self._settings = QSettings("DNSBenchmark", "DNSBenchmark")
         self._thread: QThread | None = None
         self._worker: BenchmarkWorker | None = None
         self._summaries: list[dict] = []
+        self._system_indices: set[int] = set()
 
-        # --- Panel izquierdo: servidores y opciones ---
+        # --- Opciones ---
+        self.pre_queries_spin = QSpinBox()
+        self.pre_queries_spin.setRange(0, 500)
+        self.pre_queries_spin.setSpecialValueText("Sin clasificación")
+        self.pre_queries_spin.setValue(int(self._settings.value("pre_queries", 10)))
+        self.pre_queries_spin.setToolTip(
+            "Rondas de clasificación que hacen todos los servidores. Al terminarlas solo\n"
+            f"pasan a la final los {FINALISTS} mejores (más los empatados con el último y el\n"
+            "DNS del sistema); los demás quedan descartados.\n"
+            f"Conviene un mínimo de {RECOMMENDED_PRE_QUERIES} para que la medición CDN sea completa.\n"
+            f"Con 0, o con {FINALISTS} servidores o menos, no hay clasificación."
+        )
+        self.queries_spin = QSpinBox()
+        self.queries_spin.setRange(5, 500)
+        self.queries_spin.setValue(int(self._settings.value("queries", 30)))
+        self.queries_spin.setToolTip(
+            "Rondas de la final (o de la prueba, si no hay clasificación). En cada una se envía\n"
+            "una consulta cacheada, una no cacheada y una .com. Más rondas dan resultados más\n"
+            "estables (GRC usa 50). Los finalistas empiezan de cero."
+        )
+        self.timeout_spin = QSpinBox()
+        self.timeout_spin.setRange(250, 10000)
+        self.timeout_spin.setSingleStep(250)
+        self.timeout_spin.setSuffix(" ms")
+        self.timeout_spin.setValue(int(self._settings.value("timeout_ms", 2000)))
+        self.timeout_spin.setToolTip("Tiempo tras el que una consulta se da por perdida")
+        for spin in (self.pre_queries_spin, self.queries_spin, self.timeout_spin):
+            spin.setMinimumWidth(150)
+            spin.setAlignment(Qt.AlignRight)
+
+        options_card = Card("Opciones")
+        options_form = QFormLayout()
+        options_form.setHorizontalSpacing(16)
+        options_form.setVerticalSpacing(10)
+        options_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        for text, spin in (("Pre-consultas (clasificación)", self.pre_queries_spin),
+                           ("Consultas (final)", self.queries_spin),
+                           ("Tiempo de espera", self.timeout_spin)):
+            label = QLabel(text)
+            label.setObjectName("FormLabel")
+            label.setToolTip(spin.toolTip())
+            options_form.addRow(label, spin)
+        options_card.body.addLayout(options_form)
+
+        # --- Servidores ---
         self.server_list = ServerList()
         self.server_list.set_servers(self._load_servers())
         # Anchos de columna que dejó el usuario la última vez.
@@ -826,80 +772,123 @@ class MainWindow(QMainWindow):
         self.server_list.check_requested.connect(self._check_servers)
         self.server_list.import_requested.connect(self._import_servers)
         self.server_list.checking_changed.connect(self._on_checking_changed)
-        servers_box = QGroupBox("Servidores DNS")
-        QVBoxLayout(servers_box).addWidget(self.server_list)
+        servers_card = Card("Servidores DNS")
+        servers_card.header.addWidget(self.server_list.summary_label)
+        servers_card.body.addWidget(self.server_list, 1)
 
-        self.queries_spin = QSpinBox()
-        self.queries_spin.setRange(5, 500)
-        self.queries_spin.setValue(int(self._settings.value("queries", 30)))
-        self.queries_spin.setToolTip(
-            "Rondas por servidor. En cada una se envía una consulta cacheada, una no cacheada\n"
-            "y una .com. Más rondas dan resultados más estables (GRC usa 50).\n\n"
-            f"Con muchos servidores, tras el {QUALIFYING_FRACTION:.0%} de las rondas solo siguen\n"
-            f"los {FINALISTS} mejores (y el DNS del sistema); los demás quedan descartados."
-        )
-        self.timeout_spin = QSpinBox()
-        self.timeout_spin.setRange(250, 10000)
-        self.timeout_spin.setSingleStep(250)
-        self.timeout_spin.setSuffix(" ms")
-        self.timeout_spin.setValue(int(self._settings.value("timeout_ms", 2000)))
-        self.timeout_spin.setToolTip("Tiempo tras el que una consulta se da por perdida")
-        options_box = QGroupBox("Opciones")
-        options_layout = QFormLayout(options_box)
-        options_layout.addRow("Consultas por servidor:", self.queries_spin)
-        options_layout.addRow("Tiempo de espera:", self.timeout_spin)
-
+        # --- Botones de la prueba ---
         self.start_btn = QPushButton("Iniciar prueba")
+        self.start_btn.setObjectName("Primary")
         self.start_btn.setDefault(True)
+        self.start_btn.setCursor(Qt.PointingHandCursor)
         self.start_btn.clicked.connect(self._start)
         self.stop_btn = QPushButton("Detener")
+        self.stop_btn.setObjectName("Danger")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop)
+        self._apply_run_icons()
+        theme.on_change(self._apply_run_icons)
         run_buttons = QHBoxLayout()
-        run_buttons.addWidget(self.start_btn)
-        run_buttons.addWidget(self.stop_btn)
-        self.progress = QProgressBar()
-        self.progress.setValue(0)
+        run_buttons.setSpacing(10)
+        run_buttons.addWidget(self.start_btn, 2)
+        run_buttons.addWidget(self.stop_btn, 1)
 
         left = QWidget()
         left_layout = QVBoxLayout(left)
-        left_layout.addWidget(servers_box, 1)
-        left_layout.addWidget(options_box)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(12)
+        left_layout.addWidget(servers_card, 1)
+        left_layout.addWidget(options_card)
         left_layout.addLayout(run_buttons)
-        left_layout.addWidget(self.progress)
 
-        # --- Panel derecho: resultados ---
+        # --- Progreso (arriba, a lo ancho) ---
+        self.progress_panel = ProgressPanel()
+        progress_card = Card(margins=18)
+        progress_card.body.addWidget(self.progress_panel)
+        self.pre_queries_spin.valueChanged.connect(self._plan_progress)
+        self.queries_spin.valueChanged.connect(self._plan_progress)
+        self._plan_progress()
+
+        # --- Resultados ---
+        self.podium = Podium()
         self.chart = BarChart()
         chart_scroll = QScrollArea()
         chart_scroll.setWidgetResizable(True)
+        chart_scroll.setFrameShape(QFrame.NoFrame)
         chart_scroll.setWidget(self.chart)
 
         self.results_table = QTableWidget(0, len(RESULT_COLUMNS))
+        self.results_table.setObjectName("Flat")
         for col, (title, tip) in enumerate(RESULT_COLUMNS):
             header_item = QTableWidgetItem(title)
             header_item.setToolTip(tip)
             self.results_table.setHorizontalHeaderItem(col, header_item)
+        style_table(self.results_table, 36)
+        self.results_table.setItemDelegate(ResultsDelegate(self.results_table))
         self.results_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.results_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.results_table.verticalHeader().setVisible(False)
-        header = self.results_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Interactive)
-        header.setStretchLastSection(True)
 
-        tabs = QTabWidget()
-        tabs.addTab(chart_scroll, "Gráfica")
-        tabs.addTab(self.results_table, "Tabla")
+        self.results_stack = QStackedWidget()
+        self.results_stack.addWidget(chart_scroll)
+        self.results_stack.addWidget(self.results_table)
 
-        splitter = QSplitter()
-        splitter.addWidget(left)
-        splitter.addWidget(tabs)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([420, 830])
-        self.setCentralWidget(splitter)
+        segment_box = QFrame()
+        segment_box.setObjectName("SegmentBox")
+        segment_layout = QHBoxLayout(segment_box)
+        segment_layout.setContentsMargins(3, 3, 3, 3)
+        segment_layout.setSpacing(2)
+        self._view_group = QButtonGroup(self)
+        for index, text in enumerate(("Gráfica", "Tabla")):
+            btn = QPushButton(text)
+            btn.setObjectName("Segment")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setChecked(index == 0)
+            self._view_group.addButton(btn, index)
+            segment_layout.addWidget(btn)
+        self._view_group.idClicked.connect(self.results_stack.setCurrentIndex)
+
+        self.results_info = QLabel("")
+        self.results_info.setObjectName("Muted")
+        results_card = Card("Resultados")
+        results_card.header.insertWidget(1, self.results_info)
+        results_card.header.addWidget(segment_box)
+        results_card.body.addWidget(self.podium)
+        results_card.body.addWidget(self.results_stack, 1)
+
+        self.splitter = QSplitter()
+        self.splitter.setHandleWidth(14)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(left)
+        self.splitter.addWidget(results_card)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([480, 960])
+
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(16, 16, 16, 12)
+        central_layout.setSpacing(14)
+        central_layout.addWidget(progress_card)
+        central_layout.addWidget(self.splitter, 1)
+        self.setCentralWidget(central)
+        self.statusBar().setSizeGripEnabled(False)
         self.statusBar().showMessage("Listo")
+
+        # Tamaño y reparto de la ventana de la última vez.
+        geometry = self._settings.value("geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        splitter_state = self._settings.value("splitter")
+        if splitter_state is not None:
+            self.splitter.restoreState(splitter_state)
+
         # Comprobación inicial de qué servidores responden.
         QTimer.singleShot(0, self._check_servers)
+
+    def _apply_run_icons(self) -> None:
+        t = theme.current()
+        self.start_btn.setIcon(theme.icon("play", t.accent_text))
+        self.stop_btn.setIcon(theme.icon("stop", t.danger))
 
     # --- Comprobación de servidores ---
 
@@ -929,6 +918,9 @@ class MainWindow(QMainWindow):
 
     # --- Ejecución de la prueba ---
 
+    def _plan_progress(self) -> None:
+        self.progress_panel.plan(self.pre_queries_spin.value(), self.queries_spin.value())
+
     def _start(self) -> None:
         selected = [s for s in self.server_list.servers() if s["enabled"]]
         if not selected:
@@ -949,26 +941,30 @@ class MainWindow(QMainWindow):
         if self._thread is not None:
             self._thread.wait()
 
-        # El DNS del sistema pasa siempre la clasificación previa: es la referencia
-        # para saber si merece la pena cambiar.
-        protected = [i for i, s in enumerate(selected) if s.get("system")]
+        # El DNS del sistema pasa siempre la clasificación: es la referencia para saber
+        # si merece la pena cambiar.
+        self._system_indices = {i for i, s in enumerate(selected) if s.get("system")}
         self._worker = BenchmarkWorker(
             targets,
             queries=self.queries_spin.value(),
+            pre_queries=self.pre_queries_spin.value(),
             timeout=self.timeout_spin.value() / 1000,
-            protected=protected,
+            protected=sorted(self._system_indices),
         )
         self._summaries = self._worker.initial_summaries()
         self._reset_results_table()
         self.chart.set_data(self._summaries)
-        self.progress.setValue(0)
+        self.podium.set_results([])
+        self.results_info.setText(f"{len(targets)} servidores")
+        self.progress_panel.start(self.pre_queries_spin.value(), self.queries_spin.value())
 
         self._thread = QThread()
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.server_updated.connect(self._on_server_updated)
-        self._worker.progress.connect(self._on_progress)
+        self._worker.progress.connect(self.progress_panel.set_total)
         self._worker.message.connect(self.statusBar().showMessage)
+        self._worker.phase.connect(self.progress_panel.set_phase)
         self._worker.finished.connect(self._thread.quit)
         self._worker.finished.connect(self._on_finished)
         self._set_running(True)
@@ -986,6 +982,7 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(running)
         self.server_list.setEnabled(not running)
         self.queries_spin.setEnabled(not running)
+        self.pre_queries_spin.setEnabled(not running)
         self.timeout_spin.setEnabled(not running)
 
     @Slot(int, object)
@@ -993,11 +990,6 @@ class MainWindow(QMainWindow):
         self._summaries[index] = summary
         self._fill_row(index, summary)
         self.chart.set_data(self._summaries)
-
-    @Slot(int, int)
-    def _on_progress(self, done: int, total: int) -> None:
-        self.progress.setMaximum(total)
-        self.progress.setValue(done)
 
     @Slot()
     def _on_finished(self) -> None:
@@ -1007,18 +999,27 @@ class MainWindow(QMainWindow):
                 self.server_list.set_status(s["address"], None)
 
         cancelled = any(s["status"] == Status.CANCELLED for s in self._summaries)
+        self.progress_panel.finish(cancelled)
         # Con una prueba detenida a medias los datos no son comparables: sin
         # puntuación ni top 3.
         top = [] if cancelled else recommend(self._summaries)
+        scores: list[float | None] = [None] * len(self._summaries)
         if not cancelled:
             scores = score_servers(self._summaries)
             ranks = {index: rank for rank, index in enumerate(top, start=1)}
+            # Las otras IPs de un servicio del podio no tienen puesto propio: se indica de cuál son.
+            same_service = {}
+            for group in provider_groups(self._summaries, scores):
+                if group[0] in ranks:
+                    for other in group[1:]:
+                        same_service[other] = (f"Otra IP de «{self._summaries[group[0]]['name']}» "
+                                               f"({ranks[group[0]]}º)")
             for i, s in enumerate(self._summaries):
                 self._summaries[i] = {
                     **s,
                     "score": scores[i],
                     "rank": ranks.get(i),
-                    "note": exclusion_reason(s) or "",
+                    "note": exclusion_reason(s) or same_service.get(i, ""),
                 }
                 # La ordenación sigue desactivada: la fila coincide con el índice.
                 self._fill_row(i, self._summaries[i])
@@ -1028,17 +1029,25 @@ class MainWindow(QMainWindow):
         self.results_table.sortItems(SORT_COLUMN, Qt.AscendingOrder)
         self.results_table.resizeColumnsToContents()
 
+        finalists = sum(1 for s in self._summaries
+                        if s["status"] not in (Status.ELIMINATED, Status.DEAD))
+        eliminated = sum(1 for s in self._summaries if s["status"] == Status.ELIMINATED)
+        info = f"{finalists} {'finalistas' if eliminated else 'servidores'}"
+        if eliminated:
+            info += f" · {eliminated} descartados"
+        self.results_info.setText(info)
+
+        tie = len(top) > 1 and is_tie(scores[top[0]], scores[top[1]])
         if cancelled:
             self.statusBar().showMessage("Prueba detenida")
         elif top:
+            self._show_podium(top, scores, tie)
             podium = " · ".join(
                 f"{rank}º {server_label(self._summaries[i])}" for rank, i in enumerate(top, start=1)
             )
             message = f"Prueba completada · Recomendados: {podium}"
-            if len(top) > 1:
-                best, second = (self._summaries[i]["score"] for i in top[:2])
-                if is_tie(best, second):
-                    message += " · 1º y 2º empatados: la diferencia está dentro del margen de error"
+            if tie:
+                message += " · 1º y 2º empatados: la diferencia está dentro del margen de error"
             self.statusBar().showMessage(message)
         elif any(s["cached"]["median"] is not None for s in self._summaries):
             self.statusBar().showMessage(
@@ -1047,6 +1056,55 @@ class MainWindow(QMainWindow):
             )
         else:
             self.statusBar().showMessage("Prueba completada: ningún servidor respondió")
+
+    def _show_podium(self, top: list[int], scores: list[float | None], tie: bool) -> None:
+        """Rellena el podio y la comparación con el DNS que usa ahora el sistema.
+
+        Los puestos son por servicio (ver `recommend`): cada tarjeta muestra la mejor IP y,
+        si la hay, la otra IP del mismo servicio, que sirve de DNS secundario.
+        """
+        groups = provider_groups(self._summaries, scores)
+        group_of = {i: group for group in groups for i in group}
+        system_groups = [g for g in groups if any(i in self._system_indices for i in g)]
+        reference_group = system_groups[0] if system_groups else None
+        # Se compara con la IP del sistema, que es la que se está usando de verdad.
+        reference = (next(i for i in reference_group if i in self._system_indices)
+                     if reference_group else None)
+
+        entries = []
+        for rank, i in enumerate(top, start=1):
+            s = self._summaries[i]
+            group = group_of[i]
+            is_system = group is reference_group
+            delta = None
+            if reference is not None and not is_system:
+                delta = (scores[reference] - scores[i]) / scores[reference]
+            others = [self._summaries[j]["address"] for j in group if j != i]
+            entries.append({
+                "rank": rank,
+                "name": s["name"],
+                "address": s["address"],
+                "secondary": others[0] if others else None,
+                "score": scores[i],
+                "system": is_system,
+                "delta": delta,
+            })
+
+        footer, tone = "", "muted"
+        if reference is not None:
+            s = self._summaries[reference]
+            if reference_group[0] in top:
+                footer, tone = "Tu DNS actual ya está entre los mejores: no hace falta cambiarlo.", "success"
+            else:
+                footer = (f"Tu DNS actual, {server_label(s)}, queda {groups.index(reference_group) + 1}º "
+                          f"de {len(groups)} servicios con {scores[reference]:.1f} ms.")
+        elif self._system_indices:
+            s = self._summaries[min(self._system_indices)]
+            reason = exclusion_reason(s) or "sin datos"
+            footer, tone = f"Tu DNS actual ({server_label(s)}) no puede recomendarse: {reason}.", "warning"
+        if tie:
+            footer += "  1º y 2º están empatados: la diferencia está dentro del margen de error."
+        self.podium.set_results(entries, footer.strip(), tone)
 
     # --- Tabla de resultados ---
 
@@ -1061,61 +1119,51 @@ class MainWindow(QMainWindow):
         self.results_table.resizeColumnsToContents()
 
     def _fill_row(self, row: int, s: dict) -> None:
-        status_item = QTableWidgetItem(s["status"])
-        if s["status"] == Status.DEAD:
-            status_item.setForeground(DEAD_COLOR)
-        elif s["status"] == Status.ELIMINATED:
-            status_item.setForeground(self.palette().color(QPalette.PlaceholderText))
         reliability = s["reliability"]
         rank = s.get("rank")
         score = s.get("score")
         # Al ordenar por esta columna va primero el podio, después el resto por
         # puntuación y por último los excluidos por latencia cacheada.
         cached_median = s["cached"]["median"]
+        eliminated = s["status"] == Status.ELIMINATED
         if rank:
             sort_value = rank
+        elif eliminated:
+            # Después de todos los que han llegado a la final.
+            sort_value = 2e9 + (cached_median or 0.0)
         elif score is not None:
             sort_value = 1e6 + score
         elif cached_median is not None:
             sort_value = 1e9 + cached_median
         else:
             sort_value = None
-        rank_item = NumericItem(sort_value, f"{rank}º" if rank else "")
-        rank_item.setTextAlignment(Qt.AlignCenter)
-        if rank:
-            font = rank_item.font()
-            font.setBold(True)
-            rank_item.setFont(font)
-            rank_item.setBackground(RANK_COLORS[rank - 1])
-            rank_item.setForeground(QColor("white"))
+        # El puesto se dibuja como medalla (ResultsDelegate); la celda no lleva texto.
+        rank_item = NumericItem(sort_value, "")
         items = [
             rank_item,
-            QTableWidgetItem(s["name"]),
-            QTableWidgetItem(s["address"]),
-            status_item,
+            bold(QTableWidgetItem(s["name"])),
+            set_tone(QTableWidgetItem(s["address"]), "muted"),
+            set_tone(QTableWidgetItem(s["status"]), STATUS_TONE.get(s["status"])),
             NumericItem(score, fmt_ms(score)),
         ]
         if score is not None:
-            font = items[-1].font()
-            font.setBold(True)
-            items[-1].setFont(font)
+            bold(items[-1])
         for key in CATEGORIES:
             for stat in ("median", "p90"):
                 value = s[key][stat]
-                items.append(NumericItem(value, fmt_ms(value)))
+                item = NumericItem(value, fmt_ms(value))
+                items.append(set_tone(item, "muted") if stat == "p90" else item)
         items.append(NumericItem(s["cdn_ms"], fmt_ms(s["cdn_ms"])))
         items.append(NumericItem(
             -reliability if reliability is not None else None,  # mayor fiabilidad primero
             f"{reliability:.0f} %" if reliability is not None else "—",
         ))
         note = s.get("note") or ("Secuestra NXDOMAIN" if is_hijacking(s) else "")
-        note_item = QTableWidgetItem(note)
-        if is_hijacking(s):
-            note_item.setForeground(WARNING_COLOR)
-        items.append(note_item)
+        items.append(set_tone(QTableWidgetItem(note), "warning" if is_hijacking(s) else "muted"))
         for col, item in enumerate(items):
-            if rank and col > 0:
-                item.setBackground(rank_tint(rank))
+            item.setData(RANK_ROLE, rank)
+            if eliminated and col != 3:
+                set_tone(item, "faint")
             self.results_table.setItem(row, col, item)
 
     # --- Persistencia ---
@@ -1141,13 +1189,17 @@ class MainWindow(QMainWindow):
             "server_columns", self.server_list.table.horizontalHeader().saveState()
         )
         self._settings.setValue("queries", self.queries_spin.value())
+        self._settings.setValue("pre_queries", self.pre_queries_spin.value())
         self._settings.setValue("timeout_ms", self.timeout_spin.value())
+        self._settings.setValue("geometry", self.saveGeometry())
+        self._settings.setValue("splitter", self.splitter.saveState())
         super().closeEvent(event)
 
 
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("DNS Benchmark")
+    theme.ThemeManager(app)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

@@ -21,8 +21,8 @@ No depende de la interfaz gráfica; informa del avance mediante callbacks.
 from __future__ import annotations
 
 import ipaddress
-import math
 import random
+import re
 import socket
 import statistics
 import string
@@ -124,18 +124,22 @@ CATEGORIES = ("cached", "uncached", "dotcom")
 
 # --- Clasificación previa ---
 #
-# Tras QUALIFYING_FRACTION de las rondas se hace un corte: solo siguen los FINALISTS
-# mejores (con la puntuación completa, CDN incluido) más los empatados con el último y
-# los servidores protegidos (el DNS del sistema, que es la referencia). Los demás quedan
-# descartados y la prueba continúa con los finalistas, que conservan sus muestras: todos
-# han recibido los mismos dominios, así que siguen siendo comparables.
-QUALIFYING_FRACTION = 0.3
-# Rondas mínimas antes del corte: con menos, la mediana y el p90 son poco fiables y
-# no se habrían resuelto todos los sitios de CDN_HOSTS.
-MIN_QUALIFYING_ROUNDS = len(CDN_HOSTS)
+# Si se piden pre-consultas, todos los servidores hacen primero esas rondas. Después se
+# hace un corte: solo siguen los FINALISTS mejores (con la puntuación completa, CDN
+# incluido) más los empatados con el último y los servidores protegidos (el DNS del
+# sistema, que es la referencia). Los demás quedan descartados con sus datos de la
+# clasificación, y los finalistas empiezan de cero la final con el número de consultas
+# pedido, para que sus resultados correspondan exactamente a esas rondas.
 FINALISTS = 10
-# Con tan pocos servidores vivos el corte apenas ahorraría tiempo.
-MIN_SERVERS_FOR_CUT = FINALISTS + 3
+# Con menos pre-consultas no da tiempo a resolver todos los sitios de CDN_HOSTS y la
+# medición CDN del corte sale incompleta.
+RECOMMENDED_PRE_QUERIES = len(CDN_HOSTS)
+
+
+class Phase:
+    """Fases de rondas de la prueba, para informar de por cuál va."""
+    PRE = "pre"
+    FINAL = "final"
 
 
 class Status:
@@ -328,7 +332,7 @@ def exclusion_reason(summary: dict) -> str | None:
     if summary["status"] == Status.DEAD:
         return "No responde"
     if summary["status"] == Status.ELIMINATED:
-        return "Descartado en la clasificación previa (datos provisionales)"
+        return "Descartado en la clasificación (datos de las pre-consultas)"
     if is_hijacking(summary):
         return "Secuestra NXDOMAIN (devuelve IPs para dominios que no existen)"
     if dns_cost(summary) is None:
@@ -360,17 +364,38 @@ def is_tie(score_a: float, score_b: float) -> bool:
     return abs(score_a - score_b) <= TIE_MARGIN * min(score_a, score_b)
 
 
+def provider_key(summary: dict) -> str:
+    """Clave que agrupa las IPs de un mismo servicio DNS (primaria y secundaria).
+
+    Se agrupa por nombre: «DNS4EU Ad-block» 86.54.11.13 y 86.54.11.213 son el mismo
+    servicio. El sufijo «(sistema)» no cuenta, para que el DNS del sistema se agrupe con
+    la otra IP del mismo servicio. Un servidor sin nombre (nombre = IP) va solo.
+    """
+    name = summary["name"].strip()
+    if not name or name == summary["address"]:
+        return summary["address"]
+    return re.sub(r"\s*\(sistema\)$", "", name, flags=re.IGNORECASE).casefold()
+
+
+def provider_groups(summaries: list[dict], scores: list[float | None]) -> list[list[int]]:
+    """Grupos de IPs del mismo servicio con puntuación, del mejor grupo al peor.
+
+    Dentro de cada grupo, las IPs van de la mejor a la peor.
+    """
+    ranked = sorted((i for i, sc in enumerate(scores) if sc is not None), key=lambda i: scores[i])
+    groups: dict[str, list[int]] = {}
+    for i in ranked:
+        groups.setdefault(provider_key(summaries[i]), []).append(i)
+    return list(groups.values())
+
+
 def recommend(summaries: list[dict], count: int = 3) -> list[int]:
-    """Índices de los servidores más recomendados, del mejor al peor."""
-    scores = score_servers(summaries)
-    candidates = [i for i, score in enumerate(scores) if score is not None]
-    return sorted(candidates, key=lambda i: scores[i])[:count]
+    """Índices de los servidores más recomendados, del mejor al peor.
 
-
-def qualifying_rounds(queries: int) -> int | None:
-    """Rondas tras las que se hace el corte, o None si la prueba es demasiado corta."""
-    rounds = max(math.ceil(queries * QUALIFYING_FRACTION), MIN_QUALIFYING_ROUNDS)
-    return rounds if rounds < queries else None
+    Como mucho una IP por servicio: dos IPs del mismo servicio (primaria y secundaria)
+    suelen dar casi lo mismo y ocuparían dos puestos del podio sin aportar una opción nueva.
+    """
+    return [group[0] for group in provider_groups(summaries, score_servers(summaries))[:count]]
 
 
 def select_finalists(summaries: list[dict], candidates: Iterable[int],
@@ -398,8 +423,9 @@ class Benchmark:
     Las rondas se intercalan entre servidores (en orden aleatorio en cada ronda)
     para que una congestión puntual de la red no penalice solo a uno de ellos.
 
-    Con muchos servidores se hace una clasificación previa (ver QUALIFYING_FRACTION):
-    `protected` son los índices de los servidores que pasan siempre el corte.
+    Con `pre_queries` > 0 y más de FINALISTS servidores vivos se hace antes una
+    clasificación (ver FINALISTS); `protected` son los índices de los servidores que
+    pasan siempre el corte.
     """
 
     def __init__(
@@ -407,22 +433,29 @@ class Benchmark:
         servers: list[tuple[str, str]],
         queries: int = 30,
         timeout: float = 2.0,
+        pre_queries: int = 0,
         on_update: Callable[[int, ServerResult], None] | None = None,
         on_progress: Callable[[int, int], None] | None = None,
         on_message: Callable[[str], None] | None = None,
+        on_phase: Callable[[str, int, int, int, int], None] | None = None,
         protected: Iterable[int] = (),
     ):
         self.results = [ServerResult(name, address) for name, address in servers]
         self.queries = queries
+        self.pre_queries = pre_queries
         self.timeout = timeout
         self.protected = set(protected)
         self._on_update = on_update or (lambda i, r: None)
         self._on_progress = on_progress or (lambda done, total: None)
         self._on_message = on_message or (lambda text: None)
+        # on_phase(fase, ronda en curso (desde 1), rondas, servidores hechos en la ronda,
+        # servidores por ronda). Con rondas = 0 la fase no se hace.
+        self._on_phase = on_phase or (lambda phase, current, rounds, done, total: None)
         self._stopped = False
         self._done = 0
-        # Por servidor: un paso de preparación, uno por ronda y uno de medición CDN.
-        self._total = len(self.results) * (queries + 2)
+        # Estimación inicial por servidor: un paso de preparación, uno por ronda y uno de
+        # medición CDN. Se recalcula al saber cuántos responden y tras la clasificación.
+        self._total = len(self.results) * (pre_queries + queries + 2)
         # El tiempo de conexión a una IP no depende del DNS que la devolvió.
         self._rtt_cache: dict[str, float | None] = {}
 
@@ -431,32 +464,20 @@ class Benchmark:
 
     def run(self) -> list[ServerResult]:
         alive = self._prepare_servers()
-        cut_after = qualifying_rounds(self.queries)
-        if len(alive) < MIN_SERVERS_FOR_CUT:
-            cut_after = None
-        if cut_after is not None:
-            # Estimación hasta el corte (no se sabe cuántos pasarán): rondas de
-            # clasificación y CDN de todos, y el resto de rondas y el CDN de los finalistas.
-            self._set_remaining(len(alive) * (cut_after + 1)
-                                + FINALISTS * (self.queries - cut_after + 1))
-            self._on_message(f"Clasificación previa: {len(alive)} servidores, "
-                             f"pasan los {FINALISTS} mejores")
+        if self.pre_queries > 0 and len(alive) > FINALISTS and not self._stopped:
+            # Estimación (no se sabe cuántos pasarán): rondas de clasificación y CDN de
+            # todos, y después rondas y CDN de los finalistas.
+            self._set_remaining(len(alive) * (self.pre_queries + 1)
+                                + FINALISTS * (self.queries + 1))
+            self._on_message(f"Clasificación: {len(alive)} servidores, "
+                             f"{self.pre_queries} pre-consultas; pasan los {FINALISTS} mejores")
+            self._run_rounds(alive, self.pre_queries, Phase.PRE)
+            alive = self._cut(alive)
+        else:
+            self._on_phase(Phase.PRE, 0, 0, 0, 0)
+            self._set_remaining(len(alive) * (self.queries + 1))
 
-        for round_no in range(self.queries):
-            if self._stopped:
-                break
-            if round_no == cut_after:
-                alive = self._cut(alive, round_no)
-                if self._stopped:
-                    break
-            random.shuffle(alive)
-            for i in alive:
-                if self._stopped:
-                    break
-                self._run_round(self.results[i], round_no)
-                self._on_update(i, self.results[i])
-                self._step()
-
+        self._run_rounds(alive, self.queries, Phase.FINAL)
         self._measure_cdn(alive)
 
         for i, result in enumerate(self.results):
@@ -464,6 +485,20 @@ class Benchmark:
                 result.status = Status.CANCELLED if self._stopped else Status.DONE
                 self._on_update(i, result)
         return self.results
+
+    def _run_rounds(self, alive: list[int], rounds: int, phase: str) -> None:
+        for round_no in range(rounds):
+            if self._stopped:
+                break
+            random.shuffle(alive)
+            self._on_phase(phase, round_no + 1, rounds, 0, len(alive))
+            for done, i in enumerate(alive, start=1):
+                if self._stopped:
+                    break
+                self._run_round(self.results[i], round_no)
+                self._on_update(i, self.results[i])
+                self._on_phase(phase, round_no + 1, rounds, done, len(alive))
+                self._step()
 
     def _run_round(self, result: ServerResult, round_no: int) -> None:
         # Todos los servidores reciben la misma mezcla de dominios y zonas en cada
@@ -498,27 +533,32 @@ class Benchmark:
             ips = [a for a in reply.addresses if ipaddress.ip_address(a).is_global]
             result.cdn_ips.setdefault(host, []).extend(ips)
 
-    def _cut(self, alive: list[int], rounds_done: int) -> list[int]:
-        """Clasificación previa: mide el CDN con lo recogido hasta ahora y deja los finalistas.
+    def _cut(self, alive: list[int]) -> list[int]:
+        """Fin de la clasificación: mide el CDN, deja los finalistas y los pone a cero.
 
         Las IPs medidas quedan en la caché, así que en la medición final solo se miden
         las que aparezcan después.
         """
-        self._on_message("Clasificación previa: midiendo CDN…")
+        if self._stopped:
+            return alive
+        self._on_message("Clasificación: midiendo CDN…")
         self._measure_cdn(alive, final=False)
         if self._stopped:
             return alive
         summaries = [r.summary() for r in self.results]
         finalists = select_finalists(summaries, alive, self.protected)
         for i in alive:
-            if i not in finalists:
-                self.results[i].status = Status.ELIMINATED
+            result = self.results[i]
+            if i in finalists:
+                # La final empieza de cero: sus resultados son solo los de la final.
+                result = self.results[i] = ServerResult(result.name, result.address)
+                result.status = Status.TESTING
             else:
-                self.results[i].status = Status.TESTING
-            self._on_update(i, self.results[i])
-        self._set_remaining(len(finalists) * (self.queries - rounds_done + 1))
-        self._on_message(f"Final: {len(finalists)} servidores "
-                         f"({len(alive) - len(finalists)} descartados en la clasificación previa)")
+                result.status = Status.ELIMINATED
+            self._on_update(i, result)
+        self._set_remaining(len(finalists) * (self.queries + 1))
+        self._on_message(f"Final: {len(finalists)} servidores, {self.queries} consultas "
+                         f"({len(alive) - len(finalists)} descartados en la clasificación)")
         return finalists
 
     def _measure_cdn(self, alive: list[int], final: bool = True) -> None:

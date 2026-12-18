@@ -9,7 +9,6 @@ __pycache__/
 
 # Empaquetado
 build/
-dist/
 *.spec
 
 # Editores / SO
